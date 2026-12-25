@@ -1,4 +1,4 @@
-# MOR Browser in Blood
+# zen-browser-blood
 
 A small macOS browser inspired by [Zen](https://zen-browser.app): tabs in a sidebar, essentials,
 pinned tabs, workspaces and split view. It is written in
@@ -14,9 +14,9 @@ Needs Blood 0.0.23 on Apple silicon and the Xcode Command Line Tools.
 
 ```sh
 blood test
-blood build browser.main -o mor-browser-blood
-./mor-browser-blood --smoke   # 41 checks with real pages and hidden windows
-./mor-browser-blood
+blood build browser.main -o zen-browser-blood
+./zen-browser-blood --smoke   # 41 checks with real pages and hidden windows
+./zen-browser-blood
 ```
 
 `blood check` and `blood lint` without file names also check Blood's own `objc` package, which 0.0.23
@@ -34,7 +34,7 @@ refuses as a dependency. Check these files instead: `blood check *.blood` (witho
 
 All shortcuts are in the menu bar. Right-click a tab or the workspace name for more.
 
-Settings are in `~/Library/Application Support/MOR Browser (Blood)/settings.json`:
+Settings are in `~/Library/Application Support/zen-browser-blood/settings.json`:
 
 ```json
 { "unload_after_minutes": 20, "search": "https://duckduckgo.com/?q={}" }
