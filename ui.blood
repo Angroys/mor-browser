@@ -1,0 +1,591 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// The window, its sidebar and its menus. Everything is a standard AppKit control, so keyboard
+/// access, VoiceOver, dark mode and scrolling work without extra code.
+namespace browser.ui
+
+/// What a button shows. Buttons are only touched when this changes.
+@derive(Eq)
+struct Face {
+    tag: i64
+    rect: browser.layout.Rect
+    title: str = ""
+    /// Name of a system symbol, or empty.
+    symbol: str = ""
+    tip: str = ""
+    centred: bool = false
+    enabled: bool = true
+}
+
+struct Button { view: browser.mac.Obj, face: Face }
+
+pub struct Ui {
+    pub app: browser.mac.Obj
+    pub delegate: browser.mac.Obj
+    /// The run loop mode for ordinary events.
+    pub mode: browser.mac.Obj
+    pub window: browser.mac.Obj
+    root: browser.mac.Obj
+    pub side: browser.mac.Obj
+    pub address: browser.mac.Obj
+    scroll: browser.mac.Obj
+    list: browser.mac.Obj
+    separator: browser.mac.Obj
+    /// Backgrounds of the selected tabs: two in the list and one among the essentials.
+    marks: Vec<browser.mac.Obj>
+    configuration: browser.mac.Obj
+    classes: browser.mac.Classes
+    fire: objc.ObjcSel
+    pub fixed: Vec<Button> = []
+    pub rows: Vec<Button> = []
+    /// Never shown, for tests.
+    hidden: bool
+}
+
+// Autoresizing: which margins and sizes give way when the window changes size.
+const FLEX_WIDTH: u64 = 2
+const FLEX_HEIGHT: u64 = 16
+
+const CMD: u64 = 1048576
+const ALT: u64 = 524288
+const CTRL: u64 = 262144
+const SHIFT: u64 = 131072
+
+fn cg(r: browser.layout.Rect) -> objc.CgRect { objc.CgRect.new(r.x, r.y, r.w, r.h) }
+
+fn place(v: browser.mac.Obj, r: browser.layout.Rect) needs { browser.mac.Kit } {
+    browser.mac.Kit.set_frame(v, move cg(r))
+}
+
+fn make(c: objc.ObjcClass) -> browser.mac.Obj needs { browser.mac.Kit } {
+    browser.mac.Kit.view_init(browser.mac.Kit.alloc(c), move objc.CgRect.new(0.0, 0.0, 10.0, 10.0))
+}
+
+fn filled_box(kind: u64) -> browser.mac.Obj needs { browser.mac.Kit } {
+    let b = make(browser.mac.Kit.box_class())
+    browser.mac.Kit.box_type(b, kind)
+    b
+}
+
+/// A rounded background that follows light and dark mode by itself.
+fn mark() -> browser.mac.Obj needs { browser.mac.Kit } {
+    let b = filled_box(4)
+    browser.mac.Kit.box_border(b, 0.0)
+    browser.mac.Kit.set_radius(b, 8.0)
+    browser.mac.Kit.box_fill(b, browser.mac.Kit.color_quaternary(browser.mac.Kit.color_class()))
+    browser.mac.Kit.set_hidden(b, true)
+    b
+}
+
+fn set_title(o: browser.mac.Obj, text: str) needs { browser.mac.Kit } {
+    browser.mac.with_string(text) { s => browser.mac.Kit.set_title(o, s) }
+}
+
+fn configuration(private: bool) -> browser.mac.Obj needs { browser.mac.Kit } {
+    let c = browser.mac.Kit.new(browser.mac.Kit.configuration_class())
+    let stores = browser.mac.Kit.store_class()
+    browser.mac.Kit.configuration_store(c, if private { browser.mac.Kit.store_memory(stores) } else { browser.mac.Kit.store_default(stores) })
+    // Sites check for these words; the version is that of the matching Safari.
+    browser.mac.with_string("Version/26.0 Safari/605.1.15") { s => browser.mac.Kit.configuration_agent(c, s) }
+    // Sound needs a click; 1 is audio.
+    browser.mac.Kit.configuration_media(c, 1)
+    let p = browser.mac.Kit.configuration_preferences(c)
+    browser.mac.Kit.preferences_windows(p, false)
+    browser.mac.Kit.preferences_fullscreen(p, true)
+    // 1 slows pages that are not on screen, but lets them finish loading.
+    browser.mac.Kit.preferences_inactive(p, 1)
+    c
+}
+
+/// Builds everything without showing it. `None` if the Objective-C classes cannot be made.
+pub fn Ui.new(private: bool, hidden: bool, frame: Option<browser.model.Frame>) -> Option<Ui> needs { browser.mac.Kit, objc.Runtime } {
+    let app = browser.mac.Kit.app(browser.mac.Kit.app_class())
+    // 0 is an ordinary app, 2 one that can never come to the front.
+    let _ = browser.mac.Kit.app_policy(app, if hidden { 2 } else { 0 })
+    let .Some(classes) = browser.mac.classes() else { return .None }
+    let delegate = browser.mac.Kit.new(classes.delegate)
+    browser.mac.Kit.set_delegate(app, .Some(delegate))
+
+    // Titled, closable, minimizable, resizable, and content under the title bar.
+    let window = browser.mac.Kit.window_init(browser.mac.Kit.alloc(browser.mac.Kit.window_class()), move objc.CgRect.new(0.0, 0.0, 1280.0, 820.0), 32783, 2, false)
+    browser.mac.Kit.window_released(window, false)
+    browser.mac.Kit.window_transparent(window, true)
+    browser.mac.Kit.window_title(window, 1)
+    browser.mac.Kit.window_movable(window, true)
+    browser.mac.Kit.window_min(window, move objc.CgSize.new(560.0, 360.0))
+    let root = make(classes.view)
+    browser.mac.Kit.window_content(window, root)
+    if frame is .Some(f) { browser.mac.Kit.window_frame(window, move objc.CgRect.new(f.x, f.y, f.w, f.h), false) }
+    else { browser.mac.Kit.window_center(window) }
+
+    let effect = browser.mac.Kit.view_init(browser.mac.Kit.alloc(browser.mac.Kit.effect_class()), browser.mac.Kit.frame(root))
+    // 7 is the sidebar material.
+    browser.mac.Kit.effect_material(effect, 7)
+    browser.mac.Kit.view_resizing(effect, FLEX_WIDTH | FLEX_HEIGHT)
+    browser.mac.Kit.view_add(root, effect)
+
+    let side = make(classes.view)
+    browser.mac.Kit.view_resizing(side, FLEX_HEIGHT)
+    browser.mac.Kit.view_add(root, side)
+
+    let address = make(browser.mac.Kit.field_class())
+    // 1 is a rounded field.
+    browser.mac.Kit.field_bezel(address, 1)
+    browser.mac.with_string("Search or enter address") { s =>
+        browser.mac.Kit.field_placeholder(address, s)
+        browser.mac.Kit.set_label(address, s)
+    }
+    let cell = browser.mac.Kit.field_cell(address)
+    browser.mac.Kit.cell_ends(cell, false)
+    browser.mac.Kit.cell_scrollable(cell, true)
+    browser.mac.Kit.set_target(address, .Some(delegate))
+    browser.mac.Kit.set_action(address, browser.mac.selector("entered:"))
+    browser.mac.Kit.view_add(side, address)
+
+    let scroll = make(browser.mac.Kit.scroll_class())
+    browser.mac.Kit.set_background(scroll, false)
+    browser.mac.Kit.scroll_bar(scroll, true)
+    browser.mac.Kit.scroll_autohide(scroll, true)
+    browser.mac.Kit.view_resizing(scroll, FLEX_HEIGHT)
+    browser.mac.Kit.view_add(side, scroll)
+    let list = make(classes.view)
+    browser.mac.Kit.scroll_document(scroll, list)
+
+    let marks: Vec<browser.mac.Obj> = [mark(), mark(), mark()]
+    browser.mac.Kit.view_add(list, marks[0])
+    browser.mac.Kit.view_add(list, marks[1])
+    browser.mac.Kit.view_add(side, marks[2])
+    // 2 is a separator line.
+    let separator = filled_box(2)
+    browser.mac.Kit.view_add(list, separator)
+
+    browser.mac.Kit.set_delegate(window, .Some(delegate))
+    .Some(Ui {
+        app, delegate, window, root, side, address, scroll, list, separator, marks, classes, hidden
+        mode: browser.mac.string("kCFRunLoopDefaultMode")
+        configuration: configuration(private)
+        fire: browser.mac.selector("fire:")
+    })
+}
+
+pub fn Ui.show(u: Ui) needs { browser.mac.Kit } {
+    if u.hidden { return }
+    browser.mac.Kit.window_show(u.window, .None)
+    browser.mac.Kit.app_activate(u.app, true)
+}
+
+pub fn Ui.hide(u: Ui) needs { browser.mac.Kit } { browser.mac.Kit.window_hide(u.window, .None) }
+
+/// Every sidebar button.
+pub fn Ui.buttons(u: Ui) -> Vec<browser.mac.Obj> {
+    let out: Vec<browser.mac.Obj> = []
+    for b in u.fixed { out.push(b.view) }
+    for b in u.rows { out.push(b.view) }
+    out
+}
+
+pub fn Ui.focus(u: Ui, v: browser.mac.Obj) needs { browser.mac.Kit } { let _ = browser.mac.Kit.window_focus(u.window, .Some(v)) }
+
+pub fn Ui.window_frame(u: Ui) -> browser.model.Frame needs { browser.mac.Kit } {
+    let r = browser.mac.Kit.frame(u.window)
+    browser.model.Frame { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }
+}
+
+pub fn Ui.edit_address(u: Ui) needs { browser.mac.Kit } {
+    // Selecting the text also puts the cursor there, but not in a hidden view.
+    browser.mac.Kit.set_hidden(u.side, false)
+    browser.mac.Kit.field_select(u.address, .None)
+}
+
+pub fn Ui.is_editing(u: Ui) -> bool needs { browser.mac.Kit } { browser.mac.Kit.field_editor(u.address) is .Some(_) }
+
+pub fn Ui.typed_address(u: Ui) -> str needs { browser.mac.Kit } { browser.mac.text(.Some(browser.mac.Kit.field_text(u.address))) }
+
+/// A new web view with rounded corners, retained by the caller.
+pub fn Ui.web_view(u: Ui) -> browser.mac.Obj needs { browser.mac.Kit } {
+    let v = browser.mac.Kit.web_init(browser.mac.Kit.alloc(browser.mac.Kit.web_class()), move objc.CgRect.new(0.0, 0.0, 1000.0, 700.0), u.configuration)
+    browser.mac.Kit.web_navigation(v, .Some(u.delegate))
+    browser.mac.Kit.web_interface(v, .Some(u.delegate))
+    browser.mac.Kit.web_gestures(v, true)
+    browser.mac.Kit.web_magnification(v, true)
+    browser.mac.Kit.view_resizing(v, FLEX_WIDTH | FLEX_HEIGHT)
+    browser.mac.Kit.view_layered(v, true)
+    if browser.mac.Kit.view_layer(v) is .Some(l) {
+        browser.mac.Kit.set_radius(l, 10.0)
+        browser.mac.Kit.layer_mask(l, true)
+    }
+    browser.mac.Kit.set_hidden(v, true)
+    browser.mac.Kit.view_add(u.root, v)
+    v
+}
+
+/// Gives the buttons their faces, making or removing buttons as needed.
+fn fit(mut buttons: Vec<Button>, move faces: Vec<Face>, u: (browser.mac.Obj, browser.mac.Obj, objc.ObjcClass, objc.ObjcSel)) needs { browser.mac.Kit } {
+    let (parent, target, class, action) = u
+    while buttons.len() > faces.len() {
+        let b = buttons.pop() catch { NotFound { .. } => return }
+        browser.mac.Kit.view_remove(b.view)
+        browser.mac.Kit.release(b.view)
+    }
+    for i in 0..faces.len() {
+        let fresh = i >= buttons.len()
+        if fresh {
+            let v = make(class)
+            // 7 only acts on release; borderless buttons look like plain text and symbols.
+            browser.mac.Kit.button_type(v, 7)
+            browser.mac.Kit.set_bordered(v, false)
+            browser.mac.Kit.button_break(v, 4)
+            browser.mac.Kit.set_target(v, .Some(target))
+            browser.mac.Kit.set_action(v, action)
+            browser.mac.Kit.view_add(parent, v)
+            buttons.push(Button { view: v, face: Face { tag: -1, rect: browser.layout.Rect.new(0.0, 0.0, 0.0, 0.0) } })
+        }
+        let f = faces[i]
+        let v = buttons[i].view
+        let old = buttons[i].face
+        if !fresh && old == f { continue }
+        if old.rect != f.rect { place(v, f.rect) }
+        if old.tag != f.tag { browser.mac.Kit.set_tag(v, f.tag) }
+        if fresh || old.title != f.title { set_title(v, f.title) }
+        if fresh || old.symbol != f.symbol {
+            let image: Option<browser.mac.Obj> = if f.symbol.len() == 0 { .None } else {
+                browser.mac.with_string(f.symbol) { s => browser.mac.Kit.image_symbol(browser.mac.Kit.image_class(), s, .None) }
+            }
+            browser.mac.Kit.button_image(v, image)
+        }
+        // Image position: 0 none, 1 alone, 7 before the text. Alignment: 0 left, 1 centred.
+        browser.mac.Kit.button_image_position(v, if f.symbol.len() == 0 { 0 } else if f.title.len() == 0 { 1 } else { 7 })
+        browser.mac.Kit.button_alignment(v, if f.centred { 1 } else { 0 })
+        if fresh || old.tip != f.tip {
+            browser.mac.with_string(f.tip) { s =>
+                browser.mac.Kit.set_tip(v, s)
+                browser.mac.Kit.set_label(v, s)
+            }
+        }
+        browser.mac.Kit.set_enabled(v, f.enabled)
+        buttons[i].face = f.clone()
+    }
+}
+
+/// `about:blank` means nothing to a reader.
+fn label(t: browser.model.Tab) -> str {
+    if t.title.len() == 0 && t.url == "about:blank" { "New Tab" } else { t.label() }
+}
+
+/// First letter of the address, for a tab that is only a square.
+fn initial(t: browser.model.Tab) -> str {
+    for c in browser.address.short(t.url).chars() {
+        let out = ""
+        out.push_char(c)
+        return std.text.ascii_upper_str(out)
+    }
+    "•"
+}
+
+fn face(mut a: browser.app.App, item: browser.layout.Item) -> Face needs { browser.mac.Kit } {
+    let rect = item.rect
+    let active = a.state.active() ?? 0
+    let web = a.web(active)
+    match item.target {
+        .Compact => Face { tag: a.tag(.Compact), rect, symbol: "sidebar.left", tip: "Hide sidebar" }
+        .Back => Face { tag: a.tag(.Back), rect, symbol: "chevron.left", tip: "Back", enabled: if web is .Some(w) { browser.mac.Kit.web_can_back(w.view) } else { false } }
+        .Forward => Face { tag: a.tag(.Forward), rect, symbol: "chevron.right", tip: "Forward", enabled: if web is .Some(w) { browser.mac.Kit.web_can_forward(w.view) } else { false } }
+        .Reload => {
+            let busy = if web is .Some(w) { browser.mac.Kit.web_loading(w.view) } else { false }
+            Face { tag: a.tag(.Reload), rect, symbol: if busy { "xmark" } else { "arrow.clockwise" }, tip: if busy { "Stop" } else { "Reload" }, enabled: web is .Some(_) }
+        }
+        .Essential(id) => {
+            let tag = a.tag(.Select(id))
+            if a.state.tab(id) is .Some(t) { Face { tag, rect, title: initial(t), tip: label(t), centred: true } } else { Face { tag, rect } }
+        }
+        .Title => Face { tag: a.tag(.SpaceMenu), rect, title: a.state.space().name.clone(), tip: "Workspace" }
+        .Tab(id) => {
+            let tag = a.tag(.Select(id))
+            // Leaves room for the close button.
+            let r = browser.layout.Rect { x: rect.x + 8.0, w: rect.w - 40.0, ..rect }
+            if a.state.tab(id) is .Some(t) {
+                let symbol = if !t.loaded { "circle.dashed" } else if t.kind == .Pinned { "pin" } else { "globe" }
+                Face { tag, rect: r, title: label(t), symbol, tip: label(t) }
+            } else { Face { tag, rect: r } }
+        }
+        .Close(id) => Face { tag: a.tag(.Close(id)), rect, symbol: "xmark", tip: "Close tab" }
+        .NewTab => Face { tag: a.tag(.NewTab), rect: browser.layout.Rect { x: rect.x + 8.0, w: rect.w - 8.0, ..rect }, title: "New Tab", symbol: "plus", tip: "New tab" }
+        .Space(id) => {
+            let name = ""
+            for s in a.state.spaces { if s.id == id { name = s.name.clone() } }
+            Face { tag: a.tag(.GoSpace(id)), rect, symbol: if id == a.state.current { "circle.fill" } else { "circle" }, tip: name }
+        }
+        .AddSpace => Face { tag: a.tag(.NewSpace), rect, symbol: "plus", tip: "New workspace" }
+    }
+}
+
+/// Puts a background behind a selected tab.
+fn set_mark(m: browser.mac.Obj, at: Option<browser.layout.Rect>) needs { browser.mac.Kit } {
+    browser.mac.Kit.set_hidden(m, at is .None)
+    if at is .Some(r) { place(m, r) }
+}
+
+/// Makes the window show the state.
+pub fn draw(mut a: browser.app.App) needs { browser.mac.Kit, objc.Runtime } {
+    let size = browser.mac.Kit.frame(a.ui.root).size
+    // The sidebar comes back while an address is typed.
+    let compact = a.state.compact && !a.ui.is_editing()
+    let visible = a.state.visible()
+    let width = a.state.sidebar_width
+
+    let l = browser.layout.sidebar(a.state, width, size.height)
+    place(a.ui.side, browser.layout.Rect.new(0.0, 0.0, width, size.height))
+    browser.mac.Kit.set_hidden(a.ui.side, compact)
+    place(a.ui.address, browser.layout.Rect { y: l.address.y + 5.0, h: 26.0, ..l.address })
+    place(a.ui.scroll, l.list)
+    place(a.ui.list, browser.layout.Rect.new(0.0, 0.0, width, std.num.max(l.content, l.list.h)))
+    place(a.ui.separator, browser.layout.Rect.new(browser.layout.GAP, l.separator, width - 2.0 * browser.layout.GAP, 1.0))
+
+    let fixed: Vec<Face> = []
+    for item in l.fixed { fixed.push(face(mut a, item)) }
+    let rows: Vec<Face> = []
+    for item in l.rows { rows.push(face(mut a, item)) }
+    let common = (a.ui.delegate, a.ui.classes.button, a.ui.fire)
+    fit(mut a.ui.fixed, move fixed, (a.ui.side, common.0, common.1, common.2))
+    fit(mut a.ui.rows, move rows, (a.ui.list, common.0, common.1, common.2))
+
+    let selected: Vec<browser.layout.Rect> = []
+    for item in l.rows { if item.target is .Tab(id) && visible.contains(id) { selected.push(item.rect) } }
+    set_mark(a.ui.marks[0], selected.get_cloned(0))
+    set_mark(a.ui.marks[1], selected.get_cloned(1))
+    let square: Option<browser.layout.Rect> = .None
+    for item in l.fixed { if item.target is .Essential(id) && visible.contains(id) { square = .Some(item.rect) } }
+    set_mark(a.ui.marks[2], square)
+
+    let left = if compact { browser.layout.GAP } else { width }
+    // Without the sidebar the window buttons need a row of their own.
+    let top = if compact { browser.layout.TOP } else { browser.layout.GAP }
+    let panes = browser.layout.panes(size.width, size.height, left, top, a.state.split())
+    for w in a.webs {
+        let at = visible.find_index({ id => id == w.id })
+        browser.mac.Kit.set_hidden(w.view, at is .None)
+        if at is .Some(i) && i < panes.len() { place(w.view, panes[i]) }
+    }
+
+    let title = "MOR Browser"
+    let url = ""
+    if a.state.active() is .Some(id) && a.state.tab(id) is .Some(t) {
+        title = label(t)
+        if t.url != "about:blank" { url = t.url.clone() }
+    }
+    set_title(a.ui.window, title)
+    // Never overwrites what is being typed.
+    if !a.ui.is_editing() && a.ui.typed_address() != url {
+        browser.mac.with_string(url) { s => browser.mac.Kit.field_set(a.ui.address, s) }
+    }
+}
+
+fn menu(title: str) -> browser.mac.Obj needs { browser.mac.Kit } {
+    browser.mac.with_string(title) { s => browser.mac.Kit.menu_init(browser.mac.Kit.alloc(browser.mac.Kit.menu_class()), s) }
+}
+
+fn item(m: browser.mac.Obj, title: str, action: objc.ObjcSel, key: str, flags: u64) -> browser.mac.Obj needs { browser.mac.Kit } {
+    let t = browser.mac.string(title)
+    let k = browser.mac.string(key)
+    let i = browser.mac.Kit.item_init(browser.mac.Kit.alloc(browser.mac.Kit.item_class()), t, action, k)
+    browser.mac.Kit.release(t)
+    browser.mac.Kit.release(k)
+    browser.mac.Kit.item_flags(i, flags)
+    browser.mac.Kit.menu_add(m, i)
+    // The menu keeps it.
+    browser.mac.Kit.release(i)
+    i
+}
+
+/// An item that runs one of our commands.
+fn command(mut a: browser.app.App, m: browser.mac.Obj, title: str, act: browser.app.Action, key: str, flags: u64) needs { browser.mac.Kit } {
+    let i = item(m, title, a.ui.fire, key, flags)
+    browser.mac.Kit.set_target(i, .Some(a.ui.delegate))
+    browser.mac.Kit.set_tag(i, a.tag(act))
+}
+
+/// An item that AppKit or the focused page handles.
+fn standard(m: browser.mac.Obj, title: str, action: str, key: str, flags: u64) needs { browser.mac.Kit, objc.Runtime } {
+    let _ = item(m, title, browser.mac.selector(action), key, flags)
+}
+
+fn line(m: browser.mac.Obj) needs { browser.mac.Kit } { browser.mac.Kit.menu_add(m, browser.mac.Kit.item_separator(browser.mac.Kit.item_class())) }
+
+/// Adds `child` to `m` and gives it up.
+fn submenu(m: browser.mac.Obj, title: str, child: browser.mac.Obj) needs { browser.mac.Kit } {
+    let i = browser.mac.Kit.new(browser.mac.Kit.item_class())
+    set_title(i, title)
+    browser.mac.Kit.item_submenu(i, child)
+    browser.mac.Kit.menu_add(m, i)
+    browser.mac.Kit.release(i)
+    browser.mac.Kit.release(child)
+}
+
+/// The menu bar, which holds every shortcut.
+pub fn menu_bar(mut a: browser.app.App) -> browser.mac.Obj needs { browser.mac.Kit, objc.Runtime } {
+    let bar = menu("")
+    let m = menu("MOR Browser")
+    standard(m, "About MOR Browser", "orderFrontStandardAboutPanel:", "", CMD)
+    line(m)
+    standard(m, "Hide MOR Browser", "hide:", "h", CMD)
+    standard(m, "Hide Others", "hideOtherApplications:", "h", CMD | ALT)
+    line(m)
+    command(mut a, m, "Quit MOR Browser", .Quit, "q", CMD)
+    submenu(bar, "MOR Browser", m)
+
+    m = menu("File")
+    command(mut a, m, "New Tab", .NewTab, "t", CMD)
+    command(mut a, m, "Open Address", .EditAddress, "l", CMD)
+    command(mut a, m, "Reopen Closed Tab", .Reopen, "t", CMD | SHIFT)
+    line(m)
+    command(mut a, m, "Close Tab", .Close(0), "w", CMD)
+    command(mut a, m, "Close Unpinned Tabs", .CloseUnpinned, "k", CMD | SHIFT)
+    submenu(bar, "File", m)
+
+    m = menu("Edit")
+    standard(m, "Undo", "undo:", "z", CMD)
+    standard(m, "Redo", "redo:", "z", CMD | SHIFT)
+    line(m)
+    standard(m, "Cut", "cut:", "x", CMD)
+    standard(m, "Copy", "copy:", "c", CMD)
+    standard(m, "Paste", "paste:", "v", CMD)
+    standard(m, "Select All", "selectAll:", "a", CMD)
+    line(m)
+    command(mut a, m, "Copy Address", .CopyAddress(0), "c", CMD | SHIFT)
+    submenu(bar, "Edit", m)
+
+    m = menu("View")
+    command(mut a, m, "Compact Mode", .Compact, "s", CMD)
+    line(m)
+    command(mut a, m, "Reload or Stop", .Reload, "r", CMD)
+    command(mut a, m, "Reload Without Cache", .ReloadAll, "r", CMD | SHIFT)
+    command(mut a, m, "Back", .Back, "[", CMD)
+    command(mut a, m, "Forward", .Forward, "]", CMD)
+    line(m)
+    command(mut a, m, "Zoom In", .Zoom(1), "+", CMD)
+    command(mut a, m, "Zoom Out", .Zoom(-1), "-", CMD)
+    command(mut a, m, "Actual Size", .Zoom(0), "0", CMD)
+    line(m)
+    command(mut a, m, "Split Side by Side", .SplitSide, "v", CMD | ALT)
+    command(mut a, m, "Split Stacked", .SplitStacked, "h", CMD | ALT | SHIFT)
+    command(mut a, m, "Unsplit", .Unsplit, "u", CMD | ALT)
+    line(m)
+    standard(m, "Enter Full Screen", "toggleFullScreen:", "f", CMD | CTRL)
+    submenu(bar, "View", m)
+
+    m = menu("Tabs")
+    command(mut a, m, "Next Tab", .NextTab, "\t", CTRL)
+    command(mut a, m, "Previous Tab", .PreviousTab, "\u{19}", CTRL | SHIFT)
+    line(m)
+    command(mut a, m, "Pin or Unpin Tab", .Pin(0), "d", CMD | SHIFT)
+    command(mut a, m, "Add to or Remove from Essentials", .Essential(0), "", CMD)
+    command(mut a, m, "Duplicate Tab", .Duplicate(0), "", CMD)
+    line(m)
+    for n in 1..10 { command(mut a, m, if n == 9 { "Last Tab" } else { "Tab $n" }, .NthTab(n), "$n", CMD) }
+    submenu(bar, "Tabs", m)
+
+    m = menu("Workspaces")
+    space_items(mut a, m)
+    line(m)
+    // The keys are the arrows, which AppKit numbers from U+F700.
+    command(mut a, m, "Next Workspace", .NextSpace, "\u{F703}", CMD | ALT)
+    command(mut a, m, "Previous Workspace", .PreviousSpace, "\u{F702}", CMD | ALT)
+    line(m)
+    for n in 1..10 { command(mut a, m, "Workspace $n", .NthSpace(n), "$n", CTRL) }
+    submenu(bar, "Workspaces", m)
+
+    m = menu("Window")
+    standard(m, "Minimize", "performMiniaturize:", "m", CMD)
+    standard(m, "Zoom", "performZoom:", "", CMD)
+    submenu(bar, "Window", m)
+    bar
+}
+
+fn space_items(mut a: browser.app.App, m: browser.mac.Obj) needs { browser.mac.Kit } {
+    command(mut a, m, "New Workspace", .NewSpace, "", CMD)
+    command(mut a, m, "Rename Workspace…", .RenameSpace, "", CMD)
+    command(mut a, m, "Delete Workspace", .DeleteSpace, "", CMD)
+}
+
+/// Shows a menu at the mouse and waits until it closes. The choice arrives as a click.
+fn popup(u: Ui, m: browser.mac.Obj) needs { browser.mac.Kit } {
+    if !u.hidden { let _ = browser.mac.Kit.menu_popup(m, .None, browser.mac.Kit.mouse(browser.mac.Kit.event_class()), .None) }
+    browser.mac.Kit.release(m)
+}
+
+pub fn space_menu(mut a: browser.app.App) needs { browser.mac.Kit } {
+    let m = menu("")
+    space_items(mut a, m)
+    popup(a.ui, m)
+}
+
+pub fn tab_menu(mut a: browser.app.App, id: u64) needs { browser.mac.Kit } {
+    let kind: browser.model.Kind = .Normal
+    if a.state.tab(id) is .Some(t) { kind = t.kind } else { return }
+    let visible = a.state.visible().contains(id)
+    let m = menu("")
+    command(mut a, m, if kind == .Normal { "Pin Tab" } else { "Unpin Tab" }, .Pin(id), "", CMD)
+    command(mut a, m, if kind == .Essential { "Remove from Essentials" } else { "Add to Essentials" }, .Essential(id), "", CMD)
+    command(mut a, m, "Duplicate", .Duplicate(id), "", CMD)
+    command(mut a, m, "Copy Address", .CopyAddress(id), "", CMD)
+    line(m)
+    if visible && a.state.split() is .Some(_) { command(mut a, m, "Unsplit", .Unsplit, "", CMD) }
+    if !visible && kind != .Essential { command(mut a, m, "Split With Current Tab", .SplitWith(id), "", CMD) }
+    if kind != .Essential && a.state.spaces.len() > 1 {
+        let sub = menu("")
+        for i in 0..a.state.spaces.len() {
+            let s = a.state.spaces[i].id
+            let name = a.state.spaces[i].name.clone()
+            if !a.state.spaces[i].tabs.any({ t => t.id == id }) { command(mut a, sub, name, .SendTo { tab: id, space: s }, "", CMD) }
+        }
+        submenu(m, "Move to Workspace", sub)
+    }
+    if !visible && a.web(id) is .Some(_) { command(mut a, m, "Unload", .Unload(id), "", CMD) }
+    line(m)
+    command(mut a, m, if kind == .Normal { "Close Tab" } else { "Reset and Unload" }, .Close(id), "", CMD)
+    if kind != .Normal { command(mut a, m, "Remove Tab", .Remove(id), "", CMD) }
+    popup(a.ui, m)
+}
+
+/// 1000 is the first button of an alert.
+fn alert(text: str, yes: str, view: Option<browser.mac.Obj>) -> bool needs { browser.mac.Kit } {
+    let a = browser.mac.Kit.new(browser.mac.Kit.alert_class())
+    browser.mac.with_string(text) { s => browser.mac.Kit.alert_text(a, s) }
+    browser.mac.with_string(yes) { s => let _ = browser.mac.Kit.alert_button(a, s) }
+    browser.mac.with_string("Cancel") { s => let _ = browser.mac.Kit.alert_button(a, s) }
+    if view is .Some(v) { browser.mac.Kit.alert_view(a, v) }
+    let ok = browser.mac.Kit.alert_run(a) == 1000
+    browser.mac.Kit.release(a)
+    ok
+}
+
+pub fn confirm(text: str, yes: str) -> bool needs { browser.mac.Kit } { alert(text, yes, .None) }
+
+pub fn ask(text: str, value: str) -> Option<str> needs { browser.mac.Kit } {
+    let field = browser.mac.Kit.view_init(browser.mac.Kit.alloc(browser.mac.Kit.field_class()), move objc.CgRect.new(0.0, 0.0, 240.0, 24.0))
+    browser.mac.with_string(value) { s => browser.mac.Kit.field_set(field, s) }
+    let ok = alert(text, "OK", .Some(field))
+    let typed = browser.mac.text(.Some(browser.mac.Kit.field_text(field)))
+    browser.mac.Kit.release(field)
+    if ok { .Some(typed) } else { .None }
+}
+
+pub fn copy_text(text: str) needs { browser.mac.Kit } {
+    let p = browser.mac.Kit.pasteboard(browser.mac.Kit.pasteboard_class())
+    let _ = browser.mac.Kit.pasteboard_clear(p)
+    let kind = browser.mac.string("public.utf8-plain-text")
+    browser.mac.with_string(text) { s => let _ = browser.mac.Kit.pasteboard_set(p, s, kind) }
+    browser.mac.Kit.release(kind)
+}
+
+test "tabs have readable labels" {
+    let t = browser.model.Tab { id: 1, url: "about:blank", kind: .Normal }
+    assert label(t) == "New Tab"
+    t.url = "https://www.example.com/"
+    assert label(t) == t.label() && label(t) != "New Tab"
+    assert initial(t) == "E"
+    t.url = ""
+    assert initial(t) == "•"
+}
