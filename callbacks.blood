@@ -1,0 +1,124 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// What Objective-C calls. The first two parameters are always the receiver and the selector.
+namespace browser.mac
+
+const COMMAND_KEY: u64 = 1048576
+const LINK_ACTIVATED: i64 = 0
+const CANCEL: i64 = 0
+const ALLOW: i64 = 1
+/// "Cancelled", and "frame load interrupted", which follows a cancelled decision.
+const CANCELLED: i64 = -999
+const INTERRUPTED: i64 = 102
+
+@c_fn("mor_fire")
+pub fn on_fire(this: Obj, cmd: objc.ObjcSel, sender: Obj) {
+    provide { Kit } { post(.Click(Kit.tag(sender))) }
+}
+
+@c_fn("mor_entered")
+pub fn on_entered(this: Obj, cmd: objc.ObjcSel, sender: Obj) {
+    provide { Kit } { post(.Entered) }
+}
+
+@c_fn("mor_middle")
+pub fn on_middle(this: Obj, cmd: objc.ObjcSel, event: Obj) {
+    provide { Kit } { post(.MiddleClick(Kit.tag(this))) }
+}
+
+@c_fn("mor_right")
+pub fn on_right(this: Obj, cmd: objc.ObjcSel, event: Obj) {
+    provide { Kit } { post(.RightClick(Kit.tag(this))) }
+}
+
+@c_fn("mor_yes")
+pub fn on_yes(this: Obj, cmd: objc.ObjcSel) -> bool { true }
+
+@c_fn("mor_resized")
+pub fn on_resized(this: Obj, cmd: objc.ObjcSel, notification: Obj) {
+    provide { Kit } { post(.Resized) }
+}
+
+/// The close button hides the window; the browser goes on until it is told to quit.
+@c_fn("mor_should_close")
+pub fn on_should_close(this: Obj, cmd: objc.ObjcSel, window: Obj) -> bool {
+    provide { Kit } { post(.HideWindow) }
+    false
+}
+
+@c_fn("mor_reopen")
+pub fn on_reopen(this: Obj, cmd: objc.ObjcSel, app: Obj, visible: bool) -> bool {
+    provide { Kit } { post(.ShowWindow) }
+    true
+}
+
+@c_fn("mor_changed")
+pub fn on_changed(this: Obj, cmd: objc.ObjcSel, key: Option<Obj>, object: Option<Obj>, change: Option<Obj>, context: Option<Obj>) {
+    provide { Kit } { if object is .Some(web) { post(.Page(web.address())) } }
+}
+
+@c_fn("mor_navigated")
+pub fn on_navigated(this: Obj, cmd: objc.ObjcSel, web: Obj, navigation: Option<Obj>) {
+    provide { Kit } { post(.Page(web.address())) }
+}
+
+@c_fn("mor_failed")
+pub fn on_failed(this: Obj, cmd: objc.ObjcSel, web: Obj, navigation: Option<Obj>, error: Obj) {
+    provide { Kit } {
+        let code = Kit.error_code(error)
+        if code == CANCELLED || code == INTERRUPTED { post(.Page(web.address())) }
+        else { post(.Failed { error: Kit.retain(error), page: web.address() }) }
+    }
+}
+
+@c_fn("mor_crashed")
+pub fn on_crashed(this: Obj, cmd: objc.ObjcSel, web: Obj) {
+    provide { Kit } { post(.Crashed(web.address())) }
+}
+
+/// Which addresses a page may go to. Frames inside a page may also show documents it made itself.
+fn may_open(url: str, main: bool) -> bool {
+    if browser.address.is_web(url) || url.starts_with("about:") || url.starts_with("blob:") { return true }
+    !main && url.starts_with("data:")
+}
+
+fn wants_new_tab(action: Obj) -> bool needs { Kit } {
+    // WebKit counts the middle button as 4, and as 2 in older versions.
+    let button = Kit.action_button(action)
+    let command = (Kit.action_flags(action) & COMMAND_KEY) != 0
+    Kit.action_type(action) == LINK_ACTIVATED && (command || button == 2 || button == 4)
+}
+
+@c_fn("mor_decide")
+pub fn on_decide(this: Obj, cmd: objc.ObjcSel, web: Obj, action: Obj, done: Obj) {
+    provide { Kit, std.Unsafe } {
+        let url = url_of(Kit.action_request(action))
+        let main = if Kit.action_target(action) is .Some(f) { Kit.frame_main(f) } else { true }
+        let policy = if may_open(url, main) { ALLOW } else { CANCEL }
+        if policy == ALLOW && wants_new_tab(action) && browser.address.is_web(url) {
+            policy = CANCEL
+            post(.OpenBehind { url: string(url), page: web.address() })
+        }
+        let invoke = std.ffi.Ptr.from_raw<u64>(done.raw + 16).read()
+        provide { Answer } { Answer.call(invoke, done, policy) }
+    }
+}
+
+/// A page asked for a new window: it becomes a tab, without a link back to the page.
+@c_fn("mor_popup")
+pub fn on_popup(this: Obj, cmd: objc.ObjcSel, web: Obj, configuration: Obj, action: Obj, features: Obj) -> Option<Obj> {
+    provide { Kit } {
+        let url = url_of(Kit.action_request(action))
+        if browser.address.is_web(url) { post(.Open { url: string(url), page: web.address() }) }
+    }
+    .None
+}
+
+test "pages cannot reach local files or scripts" {
+    assert may_open("https://example.com/", true) && may_open("about:blank", true) && may_open("about:srcdoc", false)
+    assert may_open("data:text/html,x", false) && !may_open("data:text/html,x", true)
+    let refused: Vec<str> = ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/", "mailto:a@b.example", ""]
+    for u in refused { assert !may_open(u, true) && !may_open(u, false) }
+}

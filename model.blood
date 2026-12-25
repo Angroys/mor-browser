@@ -1,0 +1,516 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// Tabs, workspaces, splits and unloading, with no user interface and no clock.
+/// Times are seconds passed in by the caller.
+namespace browser.model
+
+pub const VERSION: u64 = 1
+pub const MAX_ESSENTIALS: u64 = 12
+pub const MIN_SIDEBAR: f64 = 163.0
+pub const MAX_SIDEBAR: f64 = 500.0
+const DEFAULT_SIDEBAR: f64 = 240.0
+const MAX_CLOSED: u64 = 25
+/// A position past every list, for "at the end".
+pub const END: u64 = 1_000_000_000
+
+@std.Json(rename_all: "lowercase") @derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Essential, Pinned, Normal }
+
+@derive(Eq, Show, std.Json)
+pub struct Tab {
+    pub id: u64
+    pub url: str
+    pub title: str = ""
+    pub kind: Kind
+    /// Address a pinned tab or essential returns to when it is closed.
+    pub home: Option<str> = .None
+    /// WebKit's back/forward state in base64, saved when the tab is unloaded or the app quits.
+    @std.Json(omit_empty) pub history: Option<str> = .None
+    /// Last moment the tab was on screen. Reset on load.
+    pub last_seen: u64 = 0
+    /// Whether a live web view exists. Reset on load.
+    pub loaded: bool = false
+}
+
+pub fn Tab.label(t: Tab) -> str { if t.title.trim().len() == 0 { t.url.clone() } else { t.title.clone() } }
+
+@std.Json(rename_all: "lowercase") @derive(Copy, Eq, Show, std.Json)
+pub enum Axis { SideBySide, Stacked }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Split { pub first: u64, pub second: u64, pub axis: Axis, pub ratio: f64 = 0.5 }
+
+pub fn Split.has(p: Split, id: u64) -> bool { p.first == id || p.second == id }
+
+@derive(Eq, Show, std.Json)
+pub struct Space {
+    pub id: u64
+    pub name: str
+    /// Pinned tabs first, then normal ones.
+    pub tabs: Vec<Tab> = []
+    /// May also name an essential.
+    pub active: Option<u64> = .None
+    pub splits: Vec<Split> = []
+}
+
+@derive(Eq, Show, std.Json)
+struct Closed { space: u64, index: u64, tab: Tab }
+
+@derive(Copy, Eq, Show)
+pub enum Close {
+    /// The tab is gone.
+    Removed
+    /// Pinned tabs and essentials stay, reset to their home address and unloaded.
+    Reset
+    Unknown
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Frame { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@derive(Eq, Show, std.Json)
+pub struct State {
+    pub version: u64
+    next_id: u64
+    pub essentials: Vec<Tab> = []
+    pub spaces: Vec<Space>
+    pub current: u64
+    pub compact: bool = false
+    pub sidebar_width: f64 = 240.0
+    pub window: Option<Frame> = .None
+    /// Never written to disk.
+    @std.Json(omit_empty) closed: Vec<Closed> = []
+}
+
+/// Where a tab lives: the essentials, or a workspace by position.
+@derive(Copy)
+enum Place { Top(u64), In { space: u64, at: u64 } }
+
+pub fn State.new() -> State {
+    State { version: VERSION, next_id: 2, spaces: [Space { id: 1, name: "Personal" }], current: 1 }
+}
+
+fn State.new_id(mut s: State) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+fn State.here(s: State) -> u64 { s.spaces.find_index({ x => x.id == s.current }) ?? 0 }
+
+pub fn State.space(s: State) -> view Space from { s } { s.spaces[s.here()] }
+
+fn State.find(s: State, id: u64) -> Option<Place> {
+    for i in 0..s.essentials.len() { if s.essentials[i].id == id { return .Some(Place.Top(i)) } }
+    for j in 0..s.spaces.len() {
+        for i in 0..s.spaces[j].tabs.len() {
+            if s.spaces[j].tabs[i].id == id { return .Some(Place.In { space: j, at: i }) }
+        }
+    }
+    .None
+}
+
+pub fn State.tab(s: State, id: u64) -> Option<view Tab> from { s } {
+    match s.find(id) {
+        .Some(.Top(i)) => s.essentials.get_view(i)
+        .Some(.In { space, at }) => s.spaces[space].tabs.get_view(at)
+        .None => .None
+    }
+}
+
+/// Changes one tab in place; does nothing for an unknown id.
+pub fn State.edit(mut s: State, id: u64, change: (mut Tab) -> ()) {
+    match s.find(id) {
+        .Some(.Top(i)) => change(mut s.essentials[i])
+        .Some(.In { space, at }) => change(mut s.spaces[space].tabs[at])
+        .None => {}
+    }
+}
+
+/// Every tab, essentials first.
+pub fn State.ids(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.essentials { out.push(t.id) }
+    for x in s.spaces { for t in x.tabs { out.push(t.id) } }
+    out
+}
+
+pub fn State.active(s: State) -> Option<u64> { s.space().active }
+
+pub fn State.split(s: State) -> Option<Split> {
+    let .Some(id) = s.active() else { return .None }
+    for p in s.space().splits { if p.has(id) { return .Some(p) } }
+    .None
+}
+
+/// Tabs on screen: none, one, or the two halves of a split.
+pub fn State.visible(s: State) -> Vec<u64> {
+    if s.split() is .Some(p) { return [p.first, p.second] }
+    if s.active() is .Some(id) { [id] } else { [] }
+}
+
+/// Records that everything on screen was seen until `now`. Runs before each change of view.
+fn State.stamp(mut s: State, now: u64) {
+    for id in s.visible() { s.edit(id, { mut t: Tab => t.last_seen = now }) }
+}
+
+fn State.space_of(s: State, id: u64) -> Option<u64> {
+    if s.find(id) is .Some(.In { space, .. }) { .Some(space) } else { .None }
+}
+
+fn pinned_count(tabs: Vec<Tab>) -> u64 {
+    let n: u64 = 0
+    for t in tabs { if t.kind == .Pinned { n += 1 } }
+    n
+}
+
+fn put(mut tabs: Vec<Tab>, at: u64, move t: Tab) {
+    let i = std.num.min(at, tabs.len())
+    tabs.insert(i, move t) catch { NotFound { .. } => {} }
+}
+
+/// Opens a normal tab at the top of the list, or right below the tab that opened it.
+pub fn State.open(mut s: State, url: str, opener: Option<u64>, activate: bool, now: u64) -> u64 {
+    s.stamp(now)
+    let id = s.new_id()
+    let j = s.here()
+    let at = pinned_count(s.spaces[j].tabs)
+    if opener is .Some(o) && s.find(o) is .Some(.In { space, at: i }) {
+        j = space
+        at = std.num.max(i + 1, pinned_count(s.spaces[space].tabs))
+    }
+    put(mut s.spaces[j].tabs, at, Tab { id, url: url.clone(), kind: .Normal, last_seen: now })
+    if activate { let _ = s.activate(id, now) }
+    id
+}
+
+pub fn State.activate(mut s: State, id: u64, now: u64) -> bool {
+    s.stamp(now)
+    match s.find(id) {
+        .Some(.In { space, .. }) => { s.current = s.spaces[space].id }
+        .Some(.Top(_)) => {}
+        .None => return false
+    }
+    let j = s.here()
+    s.spaces[j].active = .Some(id)
+    s.stamp(now)
+    true
+}
+
+/// Order used by next/previous and Cmd+number: essentials, pinned, normal.
+pub fn State.order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.essentials { out.push(t.id) }
+    for t in s.space().tabs { out.push(t.id) }
+    out
+}
+
+fn wrap(at: u64, by: i64, len: u64) -> u64 {
+    let n = len.to_i64()
+    (((at.to_i64() + by) % n + n) % n).to_u64()
+}
+
+pub fn State.step(mut s: State, by: i64, now: u64) {
+    let order = s.order()
+    if order.len() == 0 { return }
+    let next: u64 = 0
+    if s.active() is .Some(a) {
+        if (order.find_index { x => x == a }) is .Some(i) { next = wrap(i, by, order.len()) }
+    }
+    let _ = s.activate(order[next], now)
+}
+
+/// What to show once `id` stops being shown: split partner, then the next tab, then the previous.
+fn successor(x: Space, id: u64) -> Option<u64> {
+    for p in x.splits { if p.has(id) { return .Some(if p.first == id { p.second } else { p.first }) } }
+    let before: Option<u64> = .None
+    let found = false
+    let first: Option<u64> = .None
+    for t in x.tabs {
+        if t.id == id { found = true; continue }
+        if t.kind != .Normal { continue }
+        if found { return .Some(t.id) }
+        if first is .None { first = .Some(t.id) }
+        before = .Some(t.id)
+    }
+    if found { before } else { first }
+}
+
+/// Moves selection and splits away from a tab in every workspace.
+fn State.leave(mut s: State, id: u64) {
+    for x in mut s.spaces {
+        if x.active == .Some(id) { x.active = successor(x, id) }
+        x.splits.retain { p => !p.has(id) }
+    }
+}
+
+pub fn State.close(mut s: State, id: u64, now: u64) -> Close {
+    let kind: Kind = .Normal
+    if s.tab(id) is .Some(t) { kind = t.kind } else { return .Unknown }
+    s.stamp(now)
+    s.leave(id)
+    s.stamp(now)
+    if kind == .Normal { s.remove(id); return .Removed }
+    s.edit(id, { mut t: Tab =>
+        if t.home is .Some(h) { t.url = h.clone() }
+        t.history = .None
+    })
+    .Reset
+}
+
+/// Takes a tab out of its list.
+fn State.take(mut s: State, id: u64) -> Option<(Tab, u64, u64)> {
+    match s.find(id) {
+        .Some(.Top(i)) => {
+            let t = s.essentials.remove(i) catch { NotFound { .. } => return .None }
+            .Some((t, s.current, i))
+        }
+        .Some(.In { space, at }) => {
+            let t = s.spaces[space].tabs.remove(at) catch { NotFound { .. } => return .None }
+            .Some((t, s.spaces[space].id, at))
+        }
+        .None => .None
+    }
+}
+
+/// Deletes a tab of any kind and remembers it for `reopen`.
+pub fn State.remove(mut s: State, id: u64) {
+    s.leave(id)
+    let .Some((tab, space, index)) = s.take(id) else { return }
+    s.closed.push(Closed { space, index, tab })
+    if s.closed.len() > MAX_CLOSED { let _ = try s.closed.remove(0) }
+}
+
+pub fn State.reopen(mut s: State, now: u64) -> Option<u64> {
+    let c = s.closed.pop() catch { NotFound { .. } => return .None }
+    let Closed { space, index, tab } = c
+    let id = tab.id
+    tab.loaded = false
+    if tab.kind == .Essential && s.essentials.len() < MAX_ESSENTIALS {
+        put(mut s.essentials, index, move tab)
+    } else {
+        if tab.kind == .Essential { tab.kind = .Pinned }
+        let j = s.spaces.find_index({ x => x.id == space }) ?? s.here()
+        let kind = tab.kind
+        let pinned = pinned_count(s.spaces[j].tabs)
+        let at = if kind == .Pinned { std.num.min(index, pinned) } else { std.num.max(index, pinned) }
+        put(mut s.spaces[j].tabs, at, move tab)
+    }
+    let _ = s.activate(id, now)
+    .Some(id)
+}
+
+/// Moves a tab to a section and position. `index` counts the section without the tab itself.
+pub fn State.move_tab(mut s: State, id: u64, kind: Kind, index: u64) -> bool {
+    let from = s.space_of(id)
+    let old: Kind = .Normal
+    if s.tab(id) is .Some(t) { old = t.kind } else { return false }
+    if kind == .Essential && old != .Essential && s.essentials.len() >= MAX_ESSENTIALS { return false }
+    let .Some((tab, _, _)) = s.take(id) else { return false }
+    tab.kind = kind
+    if kind == .Normal { tab.home = .None } else if tab.home is .None { tab.home = .Some(tab.url.clone()) }
+    if kind == .Essential {
+        for x in mut s.spaces { x.splits.retain { p => !p.has(id) } }
+        put(mut s.essentials, index, move tab)
+        return true
+    }
+    let to = from ?? s.here()
+    let target = s.spaces[to].id
+    for x in mut s.spaces {
+        // An essential can be active in several workspaces; it now lives in one.
+        if x.id != target && x.active == .Some(id) { x.active = successor(x, id) }
+    }
+    let pinned = pinned_count(s.spaces[to].tabs)
+    let at = if kind == .Pinned { std.num.min(index, pinned) } else { pinned + index }
+    put(mut s.spaces[to].tabs, at, move tab)
+    true
+}
+
+pub fn State.toggle_pin(mut s: State, id: u64) -> bool {
+    let normal = false
+    if s.tab(id) is .Some(t) { normal = t.kind == .Normal } else { return false }
+    if normal { s.move_tab(id, .Pinned, END) } else { s.move_tab(id, .Normal, 0) }
+}
+
+pub fn State.close_unpinned(mut s: State, now: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for t in s.space().tabs { if t.kind == .Normal { ids.push(t.id) } }
+    for id in ids { let _ = s.close(id, now) }
+    ids
+}
+
+pub fn State.add_space(mut s: State, name: str, now: u64) -> u64 {
+    s.stamp(now)
+    let id = s.new_id()
+    s.spaces.push(Space { id, name: name.clone() })
+    s.current = id
+    id
+}
+
+pub fn State.rename_space(mut s: State, name: str) {
+    let out = ""
+    let n: u64 = 0
+    for c in name.trim().chars() { if n < 60 { out.push_char(c); n += 1 } }
+    let j = s.here()
+    if n > 0 { s.spaces[j].name = out }
+}
+
+pub fn State.switch_space(mut s: State, id: u64, now: u64) -> bool {
+    if !s.spaces.any({ x => x.id == id }) { return false }
+    s.stamp(now)
+    s.current = id
+    s.stamp(now)
+    true
+}
+
+pub fn State.step_space(mut s: State, by: i64, now: u64) {
+    let id = s.spaces[wrap(s.here(), by, s.spaces.len())].id
+    let _ = s.switch_space(id, now)
+}
+
+/// Deletes the current workspace with its tabs. The last workspace stays.
+pub fn State.delete_space(mut s: State, now: u64) -> Option<Vec<u64>> {
+    if s.spaces.len() < 2 { return .None }
+    s.stamp(now)
+    let j = s.here()
+    let gone = s.spaces.remove(j) catch { NotFound { .. } => return .None }
+    let gone_id = gone.id
+    s.closed.retain { c => c.space != gone_id }
+    s.current = s.spaces[if j > 0 { j - 1 } else { 0 }].id
+    s.stamp(now)
+    let ids: Vec<u64> = []
+    for t in gone.tabs { ids.push(t.id) }
+    .Some(ids)
+}
+
+/// Moves a pinned or normal tab to another workspace without switching to it.
+pub fn State.send_to_space(mut s: State, id: u64, space: u64) -> bool {
+    let .Some(from) = s.space_of(id) else { return false }
+    let .Some(to) = s.spaces.find_index({ x => x.id == space }) else { return false }
+    if from == to { return false }
+    s.leave(id)
+    let .Some((tab, _, _)) = s.take(id) else { return false }
+    let at = if tab.kind == .Normal { pinned_count(s.spaces[to].tabs) } else { 0 }
+    put(mut s.spaces[to].tabs, at, move tab)
+    true
+}
+
+/// Shows two tabs of the current workspace together. Essentials cannot be split.
+pub fn State.make_split(mut s: State, first: u64, second: u64, axis: Axis, now: u64) -> bool {
+    let j = s.here()
+    if first == second || s.space_of(first) != .Some(j) || s.space_of(second) != .Some(j) { return false }
+    s.stamp(now)
+    s.spaces[j].splits.retain { p => !p.has(first) && !p.has(second) }
+    s.spaces[j].splits.push(Split { first, second, axis })
+    s.spaces[j].active = .Some(first)
+    s.stamp(now)
+    true
+}
+
+pub fn State.unsplit(mut s: State, now: u64) -> bool {
+    let .Some(id) = s.active() else { return false }
+    s.stamp(now)
+    let j = s.here()
+    let before = s.spaces[j].splits.len()
+    s.spaces[j].splits.retain { p => !p.has(id) }
+    s.spaces[j].splits.len() != before
+}
+
+/// Loaded tabs that have been off screen for at least `after` seconds. Zero turns unloading off.
+pub fn State.idle(s: State, now: u64, after: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if after == 0 { return out }
+    let visible = s.visible()
+    for id in s.ids() {
+        if s.tab(id) is .Some(t) {
+            if t.loaded && !visible.contains(id) && now >= t.last_seen && now - t.last_seen >= after { out.push(id) }
+        }
+    }
+    out
+}
+
+/// When the next tab becomes idle, so that no periodic timer is needed.
+pub fn State.next_idle_at(s: State, after: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    if after == 0 { return best }
+    let visible = s.visible()
+    for id in s.ids() {
+        if s.tab(id) is .Some(t) {
+            let at = t.last_seen + after
+            if t.loaded && !visible.contains(id) && at < (best ?? std.u64.MAX) { best = .Some(at) }
+        }
+    }
+    best
+}
+
+/// Keeps tabs with a usable address and a new id, and forgets what only a running app knows.
+fn clean(mut tabs: Vec<Tab>, mut seen: Vec<u64>, essential: bool) {
+    let old = std.mem.replace(mut tabs, [])
+    let normal: Vec<Tab> = []
+    for t in move old {
+        if !browser.address.is_web(t.url) || seen.contains(t.id) { continue }
+        seen.push(t.id)
+        if t.home is .Some(h) && !browser.address.is_web(h) { t.home = .None }
+        t.last_seen = 0
+        t.loaded = false
+        if essential { t.kind = .Essential } else if t.kind == .Essential { t.kind = .Pinned }
+        if t.kind == .Normal { normal.push(move t) } else { tabs.push(move t) }
+    }
+    tabs.append_move(move normal)
+}
+
+fn finite(x: f64) -> bool { x - x == 0.0 }
+
+/// Makes a state read from disk safe to use, whatever it contains.
+pub fn State.repair(mut s: State) {
+    s.closed = []
+    let seen: Vec<u64> = []
+    clean(mut s.essentials, mut seen, true)
+    s.essentials.truncate(MAX_ESSENTIALS)
+    let old = std.mem.replace(mut s.spaces, [])
+    let space_ids: Vec<u64> = []
+    for x in move old {
+        if space_ids.contains(x.id) { continue }
+        space_ids.push(x.id)
+        clean(mut x.tabs, mut seen, false)
+        if x.active is .Some(a) {
+            if !x.tabs.any({ t => t.id == a }) && !s.essentials.any({ t => t.id == a }) {
+                x.active = if x.tabs.len() > 0 { .Some(x.tabs[0].id) } else { .None }
+            }
+        }
+        let used: Vec<u64> = []
+        let splits: Vec<Split> = []
+        for p in x.splits {
+            let fine = p.first != p.second && x.tabs.any({ t => t.id == p.first }) && x.tabs.any({ t => t.id == p.second })
+                && !used.contains(p.first) && !used.contains(p.second)
+            used.push(p.first)
+            used.push(p.second)
+            let ratio = if finite(p.ratio) { std.num.clamp(p.ratio, 0.1, 0.9) } else { 0.5 }
+            if fine { splits.push(Split { ratio, ..p }) }
+        }
+        x.splits = splits
+        s.spaces.push(move x)
+    }
+    if s.spaces.len() == 0 {
+        s.spaces.push(Space { id: 1, name: "Personal" })
+        space_ids.push(1)
+    }
+    if !space_ids.contains(s.current) { s.current = s.spaces[0].id }
+    for id in seen { if id >= s.next_id { s.next_id = id.saturating_add(1) } }
+    for id in space_ids { if id >= s.next_id { s.next_id = id.saturating_add(1) } }
+    s.sidebar_width = if finite(s.sidebar_width) { std.num.clamp(s.sidebar_width, MIN_SIDEBAR, MAX_SIDEBAR) } else { DEFAULT_SIDEBAR }
+    if s.window is .Some(f) {
+        if !finite(f.x) || !finite(f.y) || !finite(f.w) || !finite(f.h) || f.w < 100.0 || f.h < 100.0 { s.window = .None }
+    }
+}
+
+/// The part worth writing to disk.
+pub fn State.saved(s: State) -> State {
+    let out = s.clone()
+    out.closed = []
+    for t in mut out.essentials { t.last_seen = 0; t.loaded = false }
+    for x in mut out.spaces { for t in mut x.tabs { t.last_seen = 0; t.loaded = false } }
+    out
+}

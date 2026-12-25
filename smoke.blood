@@ -1,0 +1,264 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// Tests the real window and real pages without showing anything. Pages come from a small
+/// server on 127.0.0.1 inside this process, and the profile is a temporary folder.
+namespace browser.smoke
+
+@derive(Copy)
+struct Report { passed: u64 = 0, failed: u64 = 0 }
+
+fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } {
+    if ok { r.passed += 1 } else { r.failed += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+fn page(path: str) -> str {
+    match path {
+        "/a" => "<title>Page A</title><a id=new target=_blank href=/c>new</a><p>A"
+        "/b" => "<title>Page B</title><p>B"
+        "/c" => "<title>Page C</title><p>C"
+        "/typed" => "<title>Typed</title><input id=i><script>i.value='draft'</script>"
+        _ => "<title>Missing</title>"
+    }
+}
+
+/// Answers one waiting connection, if there is one.
+fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let conn = std.sys.Net.accept_nonblocking(listener) catch { _ => return }
+    let _ = try answer(conn)
+    std.sys.Net.close_quiet(move conn)
+}
+
+fn answer(conn: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(conn, true)?
+    let asked = std.bytes.Bytes.new()
+    // WebKit also opens connections it does not use, so silence ends the wait.
+    for _ in 0..200 {
+        match try std.sys.Net.recv_upto(conn, mut asked, 4096) {
+            .Ok(n) => if n == 0 { return }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let text = std.text.from_utf8_lossy(asked)
+        if text.contains("\r\n\r\n") {
+            let path = text.split(" ").get_cloned(1) ?? "/"
+            let body = page(path)
+            std.sys.Net.set_nonblocking(conn, false)?
+            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+            return
+        }
+    }
+}
+
+/// Runs the browser until `done`, or until `seconds` have passed.
+fn wait(mut a: browser.app.App, server: std.os.Fd, seconds: u64, done: browser.app.App -> bool) -> bool needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net } {
+    let end = browser.app.now() + seconds
+    while browser.app.now() <= end {
+        serve(server)
+        a.turn(0.01)
+        if done(a) { return true }
+    }
+    false
+}
+
+/// Title of the page a tab's web view really shows.
+fn shown(a: browser.app.App, id: u64) -> str needs { browser.mac.Kit } {
+    if a.web(id) is .Some(w) { browser.mac.text(browser.mac.Kit.title(w.view)) } else { "" }
+}
+
+/// Title that a tab keeps, also without its page.
+fn kept(a: browser.app.App, id: u64) -> str { if a.state.tab(id) is .Some(t) { t.title.clone() } else { "" } }
+
+fn is_active(a: browser.app.App, id: u64) -> bool { a.state.active() == .Some(id) }
+
+fn can_go_back(a: browser.app.App, id: u64) -> bool needs { browser.mac.Kit } {
+    if a.web(id) is .Some(w) { browser.mac.Kit.web_can_back(w.view) } else { false }
+}
+
+/// Presses the key with this code as the keyboard would, and gives it to the menu bar. Nothing is
+/// posted to the system. The codes are those of a US keyboard.
+fn press(menu: browser.mac.Obj, code: u16, flags: u64) -> bool needs { browser.mac.Kit } {
+    let .Some(raw) = browser.mac.Kit.key_new(.None, code, true) else { return false }
+    defer browser.mac.Kit.cf_release(raw)
+    browser.mac.Kit.key_flags(raw, flags)
+    if browser.mac.Kit.event_from(browser.mac.Kit.event_class(), raw) is .Some(e) { browser.mac.Kit.key(menu, e) } else { false }
+}
+
+/// Clicks the sidebar button that stands for an action.
+fn click(mut a: browser.app.App, act: browser.app.Action) -> bool needs { browser.mac.Kit } {
+    let tag = a.tag(act)
+    for v in a.ui.buttons() { if browser.mac.Kit.tag(v) == tag { browser.mac.Kit.button_click(v, .None); return true } }
+    false
+}
+
+/// True when a mouse click in the middle of a button would reach it.
+fn can_hit(mut a: browser.app.App, act: browser.app.Action) -> bool needs { browser.mac.Kit } {
+    let tag = a.tag(act)
+    for v in a.ui.buttons() {
+        if browser.mac.Kit.tag(v) != tag { continue }
+        let size = browser.mac.Kit.frame(v).size
+        let at = browser.mac.Kit.view_convert(v, move objc.CgPoint.new(size.width / 2.0, size.height / 2.0), .None)
+        // The window's outermost view also holds the title bar.
+        let outer = v
+        for _ in 0..20 { if browser.mac.Kit.view_parent(outer) is .Some(p) { outer = p } else { break } }
+        return if browser.mac.Kit.view_hit(outer, move at) is .Some(hit) { hit.address() == v.address() } else { false }
+    }
+    false
+}
+
+fn run_script(a: browser.app.App, id: u64, script: str) needs { browser.mac.Kit, objc.BlockRuntime } {
+    let .Some(w) = a.web(id) else { return }
+    let ignore = browser.mac.Kit.eval_block() { _, _ => {} }
+    browser.mac.with_string(script) { s => browser.mac.Kit.web_eval(w.view, s, ignore) }
+    objc.block_release(move ignore)
+}
+
+fn on_screen(a: browser.app.App, id: u64) -> bool needs { browser.mac.Kit } {
+    if a.web(id) is .Some(w) { !browser.mac.Kit.hidden(w.view) } else { false }
+}
+
+const CMD: u64 = 1048576
+const ALT: u64 = 524288
+const CTRL: u64 = 262144
+const SHIFT: u64 = 131072
+
+pub fn run() -> u8 needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let r = Report {}
+    try {
+        let folder = std.r#test.TempDir.with_prefix("mor-browser")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let port = std.sys.Net.local_port(server)?
+        steps(mut r, server, folder.path(), "http://127.0.0.1:$port")?
+    } catch { std.sys.IoError { path, .. } => r.check("files and sockets work ($path)", false) }
+    std.sys.Stdio.eprintln("smoke: ${r.passed} passed, ${r.failed} failed")
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+fn steps(mut r: Report, server: std.os.Fd, dir: str, site: str) needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    browser.session.prepare(dir)?
+    let state = browser.session.load(dir, browser.app.now())?
+    let settings = browser.session.settings(dir)
+    let .Some(ui) = browser.ui.Ui.new(true, true, .None) else { r.check("interface can be made", false); return }
+    let a = browser.app.App { dir: dir.clone(), settings, state, ui }
+    browser.app.start(mut a)
+    let menu = browser.mac.Kit.app_menu_now(a.ui.app)
+    let _ = wait(mut a, server, 1) { _ => true }
+
+    // Pages and the address field.
+    a.go("$site/a")
+    let one = a.state.active() ?? 0
+    r.check("a local page loads", wait(mut a, server, 20) { x => kept(x, one) == "Page A" })
+    r.check("the address field shows the address", a.ui.typed_address() == "$site/a")
+    r.check("Cmd+T opens a tab", press(menu, 17, CMD) && wait(mut a, server, 3) { x => (x.state.active() ?? 0) != one })
+    let two = a.state.active() ?? 0
+    a.go("$site/b")
+    r.check("a second page loads", wait(mut a, server, 20) { x => shown(x, two) == "Page B" })
+
+    // Switching tabs.
+    r.check("only the active page is shown", on_screen(a, two) && !on_screen(a, one))
+    r.check("a click on a tab switches to it", click(mut a, .Select(one)) && wait(mut a, server, 3) { x => is_active(x, one) })
+    r.check("the clicked page is shown", on_screen(a, one) && !on_screen(a, two))
+    r.check("Ctrl+Tab switches", press(menu, 48, CTRL) && wait(mut a, server, 3) { x => is_active(x, two) })
+    r.check("Ctrl+Shift+Tab switches back", press(menu, 48, CTRL | SHIFT) && wait(mut a, server, 3) { x => is_active(x, one) })
+    r.check("Cmd+2 selects the second tab", press(menu, 19, CMD) && wait(mut a, server, 3) { x => x.state.active() == x.state.order().get_cloned(1) })
+
+    // How it looks.
+    let round = false
+    if a.web(one) is .Some(w) && browser.mac.Kit.view_layer(w.view) is .Some(l) { round = browser.mac.Kit.radius(l) == 10.0 }
+    r.check("web views have rounded corners", round)
+    let reachable: u64 = 0
+    for act in [browser.app.Action.Compact, browser.app.Action.Reload, browser.app.Action.NewTab] { if can_hit(mut a, act) { reachable += 1 } }
+    r.check("toolbar buttons are not covered ($reachable of 3)", reachable == 3)
+
+    r.check("Cmd+S hides the sidebar", press(menu, 1, CMD) && wait(mut a, server, 3) { x => browser.mac.Kit.hidden(x.ui.side) })
+    r.check("Cmd+L shows it for typing an address", press(menu, 37, CMD) && wait(mut a, server, 3) { x => x.ui.is_editing() && !browser.mac.Kit.hidden(x.ui.side) })
+    let _ = press(menu, 48, CTRL)
+    r.check("it hides again with another tab", wait(mut a, server, 3) { x => !x.ui.is_editing() && browser.mac.Kit.hidden(x.ui.side) })
+    let _ = press(menu, 1, CMD)
+    let _ = wait(mut a, server, 1) { _ => true }
+
+    // Back and forward.
+    let _ = a.state.activate(one, browser.app.now())
+    a.go("$site/c")
+    r.check("the same tab opens another page", wait(mut a, server, 20) { x => shown(x, one) == "Page C" && kept(x, one) == "Page C" && can_go_back(x, one) })
+    r.check("Cmd+[ goes back", press(menu, 33, CMD) && wait(mut a, server, 20) { x => kept(x, one) == "Page A" })
+    r.check("Cmd+] goes forward", press(menu, 30, CMD) && wait(mut a, server, 20) { x => kept(x, one) == "Page C" })
+
+    // Pinning and split view.
+    r.check("Cmd+Shift+D pins the tab", press(menu, 2, CMD | SHIFT) && wait(mut a, server, 3) { x => x.state.tab(one) is .Some(t) && t.kind == .Pinned })
+    r.check("Cmd+Alt+V splits", press(menu, 9, CMD | ALT) && wait(mut a, server, 3) { x => x.state.visible().len() == 2 })
+    let apart = false
+    if a.web(one) is .Some(p) && a.web(two) is .Some(q) {
+        let left = browser.mac.Kit.frame(p.view)
+        let right = browser.mac.Kit.frame(q.view)
+        apart = on_screen(a, one) && on_screen(a, two) && (left.origin.x + left.size.width <= right.origin.x || right.origin.x + right.size.width <= left.origin.x)
+    }
+    r.check("both pages are side by side", apart)
+    r.check("Cmd+Alt+U ends the split", press(menu, 32, CMD | ALT) && wait(mut a, server, 3) { x => x.state.visible().len() == 1 })
+
+    // Unloading.
+    let three = a.state.open("$site/typed", .None, true, browser.app.now())
+    a.refresh()
+    let _ = wait(mut a, server, 20) { x => kept(x, three) == "Typed" }
+    let _ = a.state.activate(two, browser.app.now())
+    a.refresh()
+    for id in [one, three] { a.state.edit(id, { mut t: browser.model.Tab => t.last_seen = 0 }) }
+    r.check("an idle page is unloaded", wait(mut a, server, 20) { x => x.web(one) is .None })
+    let _ = wait(mut a, server, 1) { _ => false }
+    r.check("a page with typed text stays", a.web(three) is .Some(_))
+    r.check("a visible page stays", a.web(two) is .Some(_))
+    let _ = a.state.activate(one, browser.app.now())
+    a.refresh()
+    r.check("an unloaded page comes back with its history", wait(mut a, server, 20) { x => shown(x, one) == "Page C" && can_go_back(x, one) })
+
+    // Pages that open tabs, and pages that fail.
+    let before = a.state.ids().len()
+    run_script(a, one, "document.getElementById('new') || history.back()")
+    let _ = wait(mut a, server, 20) { x => shown(x, one) == "Page A" }
+    run_script(a, one, "document.getElementById('new').click()")
+    r.check("a link for a new window opens a tab", wait(mut a, server, 20) { x => x.state.ids().len() == before + 1 && kept(x, x.state.active() ?? 0) == "Page C" })
+    let extra = a.state.active() ?? 0
+    a.go("http://127.0.0.1:1/")
+    r.check("a failed page explains itself", wait(mut a, server, 20) { x => shown(x, extra).starts_with("Cannot open") })
+    r.check("and keeps its address", if a.state.tab(extra) is .Some(t) { t.url == "http://127.0.0.1:1/" } else { false })
+    r.check("Cmd+W closes a tab", press(menu, 13, CMD) && wait(mut a, server, 3) { x => x.state.tab(extra) is .None && x.web(extra) is .None })
+    r.check("Cmd+Shift+T reopens it", press(menu, 17, CMD | SHIFT) && wait(mut a, server, 3) { x => x.state.ids().len() == before + 1 })
+
+    // Workspaces.
+    let first = a.state.current
+    a.run(.NewSpace)
+    let _ = wait(mut a, server, 1) { _ => true }
+    r.check("a new workspace is separate", a.state.current != first && a.state.spaces.len() == 2 && !on_screen(a, one))
+    r.check("Ctrl+1 goes back to the first", press(menu, 18, CTRL) && wait(mut a, server, 3) { x => x.state.current == first })
+
+    // Session.
+    let _ = a.state.activate(one, browser.app.now())
+    a.refresh()
+    r.check("the session is saved without being asked", wait(mut a, server, 6) { x => x.save_at is .None } && std.sys.Fs.exists("$dir/session.json")?)
+    let ids = a.state.ids()
+    a.finish()
+    r.check("quitting frees every page", a.webs.len() == 0)
+    a.state = browser.session.load(dir, browser.app.now())?
+    r.check("the session has the same tabs", a.state.ids() == ids && a.state.spaces.len() == 2)
+    a.refresh()
+    r.check("a restored page loads with its history", wait(mut a, server, 20) { x => shown(x, one) == "Page A" && x.web(one) is .Some(_) })
+
+    // Without events the loop sleeps until something is due, instead of checking all the time.
+    let _ = wait(mut a, server, 4) { _ => false }
+    let turns: u64 = 0
+    let end = browser.app.now() + 3
+    while browser.app.now() < end { a.turn(3.0); turns += 1 }
+    r.check("an idle browser sleeps ($turns wake-ups in 3 s)", turns <= 6)
+
+    // Closing the window is not quitting.
+    browser.mac.Kit.window_close(a.ui.window, .None)
+    let _ = wait(mut a, server, 1) { _ => false }
+    r.check("closing the window does not quit", !a.done)
+    r.check("nothing was shown", !browser.mac.Kit.window_visible(a.ui.window) && !browser.mac.Kit.app_active(a.ui.app) && browser.mac.Kit.app_policy_now(a.ui.app) == 2)
+    r.check("Cmd+Q quits", press(menu, 12, CMD) && wait(mut a, server, 3) { x => x.done })
+    a.finish()
+}

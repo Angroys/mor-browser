@@ -1,0 +1,187 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// Geometry of the window, with the origin at the top left. Pure, so it can be tested.
+/// Proportions follow Zen Browser: 8 px element separation, 36 px tabs, 46 px essentials,
+/// workspace name above the tabs and workspace switcher below.
+namespace browser.layout
+
+pub const GAP: f64 = 8.0
+/// Height of the row that holds the window buttons.
+pub const TOP: f64 = 38.0
+pub const ROW: f64 = 36.0
+const ROW_STEP: f64 = 38.0
+const ESSENTIAL: f64 = 46.0
+const ESSENTIAL_STEP: f64 = 52.0
+const ICON: f64 = 28.0
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+
+/// What a button in the sidebar stands for.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Compact
+    Back
+    Forward
+    Reload
+    Essential(u64)
+    Title
+    Tab(u64)
+    Close(u64)
+    NewTab
+    Space(u64)
+    AddSpace
+}
+
+@derive(Copy)
+pub struct Item { pub target: Target, pub rect: Rect }
+
+pub struct Sidebar {
+    pub address: Rect
+    /// Buttons that stay in place.
+    pub fixed: Vec<Item> = []
+    /// The part of the sidebar in which the tab list scrolls.
+    pub list: Rect
+    /// Buttons inside the list, measured from the top of its content.
+    pub rows: Vec<Item> = []
+    pub separator: f64 = 0.0
+    pub content: f64 = 0.0
+}
+
+fn add(mut items: Vec<Item>, target: Target, x: f64, y: f64, w: f64, h: f64) {
+    items.push(Item { target, rect: Rect.new(x, y, w, h) })
+}
+
+/// A tab with its close button, which lies on top.
+fn row(mut items: Vec<Item>, id: u64, y: f64, inner: f64) {
+    add(mut items, .Tab(id), GAP, y, inner, ROW)
+    add(mut items, .Close(id), GAP + inner - 28.0, y + 6.0, 24.0, 24.0)
+}
+
+fn div_up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+pub fn sidebar(s: browser.model.State, width: f64, height: f64) -> Sidebar {
+    let inner = width - 2.0 * GAP
+    let l = Sidebar { address: Rect.new(GAP, TOP + 4.0, inner, ROW), list: Rect.new(0.0, 0.0, width, 0.0) }
+
+    // The window buttons use the left 76 px of the top row.
+    let top = (TOP - ICON) / 2.0 + 2.0
+    add(mut l.fixed, .Back, width - GAP - 3.0 * ICON, top, ICON, ICON)
+    add(mut l.fixed, .Forward, width - GAP - 2.0 * ICON, top, ICON, ICON)
+    add(mut l.fixed, .Reload, width - GAP - ICON, top, ICON, ICON)
+    if width >= 76.0 + 4.0 * ICON + GAP { add(mut l.fixed, .Compact, 76.0, top, ICON, ICON) }
+
+    let y = l.address.bottom() + GAP
+    let n = s.essentials.len()
+    if n > 0 {
+        let fit = std.num.clamp(((inner + 6.0) / ESSENTIAL_STEP).to_u64(), 1, 4)
+        let columns = std.num.min(fit, n)
+        let w = (inner - 6.0 * (columns - 1).to_f64()) / columns.to_f64()
+        for i in 0..n {
+            let x = GAP + (i % columns).to_f64() * (w + 6.0)
+            add(mut l.fixed, .Essential(s.essentials[i].id), x, y + (i / columns).to_f64() * ESSENTIAL_STEP, w, ESSENTIAL)
+        }
+        y += div_up(n, columns).to_f64() * ESSENTIAL_STEP + 2.0
+    }
+
+    let bottom = height - TOP - 2.0
+    let step = std.num.min((inner - ICON) / s.spaces.len().to_f64(), ICON + 4.0)
+    for i in 0..s.spaces.len() {
+        add(mut l.fixed, .Space(s.spaces[i].id), GAP + i.to_f64() * step, bottom + 5.0, std.num.min(step, ICON), ICON)
+    }
+    add(mut l.fixed, .AddSpace, width - GAP - ICON, bottom + 5.0, ICON, ICON)
+
+    l.list = Rect.new(0.0, y, width, std.num.max(bottom - y, 0.0))
+    add(mut l.rows, .Title, GAP, 0.0, inner, 30.0)
+    y = 32.0
+    for t in s.space().tabs { if t.kind == .Pinned { row(mut l.rows, t.id, y, inner); y += ROW_STEP } }
+    l.separator = y + 4.0
+    y += 9.0
+    add(mut l.rows, .NewTab, GAP, y, inner, ROW)
+    y += ROW_STEP
+    for t in s.space().tabs { if t.kind == .Normal { row(mut l.rows, t.id, y, inner); y += ROW_STEP } }
+    l.content = y
+    l
+}
+
+/// Rounded page areas: one, or two when a split is shown.
+pub fn panes(width: f64, height: f64, left: f64, top: f64, split: Option<browser.model.Split>) -> Vec<Rect> {
+    let area = Rect.new(left, top, std.num.max(width - left - GAP, 1.0), std.num.max(height - top - GAP, 1.0))
+    let .Some(p) = split else { return [area] }
+    if p.axis == .SideBySide {
+        let a = std.num.max((area.w - GAP) * p.ratio, 1.0)
+        [Rect { w: a, ..area }, Rect { x: area.x + a + GAP, w: std.num.max(area.w - a - GAP, 1.0), ..area }]
+    } else {
+        let a = std.num.max((area.h - GAP) * p.ratio, 1.0)
+        [Rect { h: a, ..area }, Rect { y: area.y + a + GAP, h: std.num.max(area.h - a - GAP, 1.0), ..area }]
+    }
+}
+
+/// Five tabs: one essential, one pinned, three normal ones.
+priv fn sample() -> (browser.model.State, Vec<u64>) {
+    let s = browser.model.State.new()
+    let ids: Vec<u64> = []
+    for i in 0..5 { ids.push(s.open("https://$i.example/", .None, true, 0)) }
+    let _ = s.move_tab(ids[0], .Essential, 0)
+    let _ = s.move_tab(ids[1], .Pinned, 0)
+    (s, ids)
+}
+
+priv fn rect_of(items: Vec<Item>, t: Target) -> Rect {
+    for i in items { if i.target == t { return i.rect } }
+    Rect.new(-1.0, -1.0, 0.0, 0.0)
+}
+
+test "every item fits, at any width" {
+    let (s, ids) = sample()
+    let widths: Vec<f64> = [163.0, 240.0, 500.0]
+    for width in widths {
+        let l = sidebar(s, width, 800.0)
+        for i in l.fixed { assert i.rect.x >= 0.0 && i.rect.right() <= width && i.rect.bottom() <= 800.0 }
+        for i in l.rows { assert i.rect.x >= 0.0 && i.rect.right() <= width && i.rect.bottom() <= l.content }
+        let tab = rect_of(l.rows, .Tab(ids[4]))
+        let close = rect_of(l.rows, .Close(ids[4]))
+        assert close.x > tab.x && close.right() < tab.right() && close.bottom() < tab.bottom()
+        assert l.list.y >= rect_of(l.fixed, .Essential(ids[0])).bottom()
+        assert l.list.bottom() <= rect_of(l.fixed, .AddSpace).y
+    }
+}
+
+test "pinned tabs are above the separator and normal ones below" {
+    let (s, ids) = sample()
+    let l = sidebar(s, 240.0, 800.0)
+    assert rect_of(l.rows, .Tab(ids[1])).bottom() < l.separator
+    assert rect_of(l.rows, .NewTab).y > l.separator
+    assert rect_of(l.rows, .Tab(ids[4])).y < rect_of(l.rows, .Tab(ids[3])).y
+}
+
+test "long lists get longer content, not a longer list" {
+    let (s, _) = sample()
+    let short = sidebar(s, 240.0, 600.0)
+    for _ in 0..40 { let _ = s.open("https://more.example/", .None, false, 0) }
+    let long = sidebar(s, 240.0, 600.0)
+    assert long.list == short.list
+    assert long.content > long.list.h
+}
+
+test "a tiny window has no negative sizes" {
+    let (s, _) = sample()
+    assert sidebar(s, 163.0, 10.0).list.h == 0.0
+    for r in panes(10.0, 10.0, 240.0, GAP, .None) { assert r.w >= 1.0 && r.h >= 1.0 }
+}
+
+test "split panes fill the area" {
+    let p = browser.model.Split { first: 1, second: 2, axis: .SideBySide }
+    let side = panes(1000.0, 600.0, 240.0, GAP, .Some(p))
+    assert side[0].right() + GAP == side[1].x
+    assert side[1].right() == 992.0
+    let stacked = panes(1000.0, 600.0, GAP, GAP, .Some(browser.model.Split { axis: .Stacked, ratio: 0.25, ..p }))
+    assert stacked[1].bottom() == 592.0
+    assert stacked[0].h < stacked[1].h
+}

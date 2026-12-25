@@ -1,0 +1,68 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// MOR Browser: vertical tabs, workspaces and split view on the system WebKit.
+namespace browser
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = """
+mor-browser-blood [OPTIONS] [ADDRESS...]
+
+  --profile DIR     Keep session and settings in DIR. Cookies stay in memory.
+  --smoke           Test the browser with hidden windows and local pages, then exit
+  --version         Print the version
+  --help            Print this help
+
+Settings are in settings.json inside the profile folder:
+~/Library/Application Support/MOR Browser (Blood)
+"""
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { _ => std.sys.Stdio.eprintln("cannot write to standard output") } }
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mor-browser: $text")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, browser.mac.Kit, objc.Runtime, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let explicit = ""
+        let smoke = false
+        let open: Vec<str> = []
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--smoke" { smoke = true }
+            else if arg == "--profile" && i + 1 < args.len() { i += 1; explicit = args[i].clone() }
+            else if arg == "--version" { say("mor-browser-blood $VERSION"); return 0 }
+            else if arg == "--help" || arg == "-h" { say(HELP); return 0 }
+            else if arg.starts_with("-") { return complain("unknown option $arg") }
+            else if browser.address.resolve(arg, browser.address.DEFAULT_SEARCH) is .Some(url) { open.push(url.clone()) }
+            i += 1
+        }
+        if smoke { return browser.smoke.run() }
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        if explicit.len() == 0 && home.len() == 0 { return complain("no home folder") }
+        let dir = if explicit.len() > 0 { explicit.clone() } else { "$home/Library/Application Support/MOR Browser (Blood)" }
+        try {
+            browser.session.prepare(dir)?
+            let .Some(lock) = std.sys.Fs.try_lock_path("$dir/session.json")? else { return complain("this profile is already open") }
+            defer std.sys.Fs.Lock.release(move lock)
+            let settings = browser.session.settings(dir)
+            let state = browser.session.load(dir, browser.app.now())?
+            for url in open { let _ = state.open(url, .None, true, browser.app.now()) }
+            if state.active() is .None { let _ = state.open("about:blank", .None, true, browser.app.now()) }
+            let .Some(ui) = browser.ui.Ui.new(explicit.len() > 0, false, state.window) else { return complain("cannot set up the interface") }
+            let a = browser.app.App { dir, settings, state, ui }
+            browser.app.start(mut a)
+            a.ui.show()
+            while !a.done { a.turn(1.0e8) }
+            a.finish()
+            0
+        } catch { std.sys.IoError { path, .. } => complain("cannot use $path") }
+    }
+}

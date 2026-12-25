@@ -1,0 +1,11 @@
+Package {
+    name: "browser"
+    version: "0.1.0"
+    entry: "browser.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["AppKit", "WebKit"] }
+    }
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+}

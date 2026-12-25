@@ -1,0 +1,198 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+namespace browser.model
+
+/// `n` tabs, the last one on top and active. Ids are listed top to bottom.
+priv fn filled(n: u64) -> (State, Vec<u64>) {
+    let s = State.new()
+    let ids: Vec<u64> = []
+    for i in 0..n { ids.push(s.open("https://$i.example/", .None, true, 0)) }
+    ids.reverse()
+    (s, ids)
+}
+
+priv fn listed(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.space().tabs { out.push(t.id) }
+    out
+}
+
+priv fn url_of(s: State, id: u64) -> str { if s.tab(id) is .Some(t) { t.url.clone() } else { "" } }
+
+test "new tabs go on top and children below their opener" {
+    let (s, ids) = filled(3)
+    assert listed(s) == ids
+    let child = s.open("https://child.example/", .Some(ids[1]), false, 0)
+    assert listed(s) == [ids[0], ids[1], child, ids[2]]
+    assert s.active() == .Some(ids[0])
+}
+
+test "closing selects next, then previous, then nothing" {
+    let (s, ids) = filled(3)
+    assert s.activate(ids[1], 0)
+    assert s.close(ids[1], 0) == .Removed
+    assert s.active() == .Some(ids[2])
+    assert s.close(ids[2], 0) == .Removed
+    assert s.active() == .Some(ids[0])
+    assert s.close(ids[0], 0) == .Removed
+    assert s.active() is .None
+    assert s.close(ids[0], 0) == .Unknown
+}
+
+test "closing a background tab keeps the active one" {
+    let (s, ids) = filled(3)
+    assert s.close(ids[2], 0) == .Removed
+    assert s.active() == .Some(ids[0])
+}
+
+test "a pinned tab is reset instead of closed" {
+    let (s, ids) = filled(2)
+    assert s.toggle_pin(ids[1])
+    assert s.activate(ids[1], 0)
+    s.edit(ids[1], { mut t: Tab => t.url = "https://elsewhere.example/" })
+    assert s.close(ids[1], 0) == .Reset
+    assert url_of(s, ids[1]) == "https://0.example/"
+    assert s.active() == .Some(ids[0])
+}
+
+test "reopen restores position and kind" {
+    let (s, ids) = filled(3)
+    assert s.close(ids[1], 0) == .Removed
+    assert s.reopen(0) == .Some(ids[1])
+    assert listed(s) == ids
+    assert s.active() == .Some(ids[1])
+    assert s.reopen(0) is .None
+    assert s.toggle_pin(ids[2])
+    s.remove(ids[2])
+    assert s.reopen(0) == .Some(ids[2])
+    assert listed(s) == [ids[2], ids[0], ids[1]]
+}
+
+test "reordering and moving between sections" {
+    let (s, ids) = filled(4)
+    assert s.move_tab(ids[0], .Normal, 2)
+    assert listed(s) == [ids[1], ids[2], ids[0], ids[3]]
+    assert s.move_tab(ids[3], .Pinned, 0)
+    assert listed(s) == [ids[3], ids[1], ids[2], ids[0]]
+    assert s.move_tab(ids[2], .Essential, 0)
+    assert s.essentials[0].id == ids[2]
+    assert listed(s) == [ids[3], ids[1], ids[0]]
+    assert s.move_tab(ids[2], .Normal, 99)
+    assert listed(s) == [ids[3], ids[1], ids[0], ids[2]]
+    assert s.spaces[0].tabs[3].home is .None
+}
+
+test "essentials are limited and shared by workspaces" {
+    let (s, ids) = filled(MAX_ESSENTIALS + 1)
+    for i in 0..MAX_ESSENTIALS { assert s.move_tab(ids[i], .Essential, 99) }
+    assert !s.move_tab(ids[MAX_ESSENTIALS], .Essential, 0)
+    let other = s.add_space("Work", 0)
+    assert s.activate(ids[0], 0)
+    assert s.current == other && s.active() == .Some(ids[0])
+    assert s.move_tab(ids[0], .Normal, 0)
+    assert s.spaces[0].active != .Some(ids[0])
+}
+
+test "workspaces keep their own tabs and selection" {
+    let (s, ids) = filled(2)
+    let home = s.current
+    let work = s.add_space("Work", 0)
+    assert s.active() is .None
+    let w = s.open("https://work.example/", .None, true, 0)
+    s.step_space(1, 0)
+    assert s.current == home && s.active() == .Some(ids[0])
+    assert s.activate(w, 0)
+    assert s.current == work
+    assert s.send_to_space(w, home)
+    assert s.active() is .None
+    assert s.spaces[0].tabs[0].id == w
+    assert s.delete_space(0) == .Some([])
+    assert s.delete_space(0) is .None
+    assert s.current == home
+}
+
+test "workspace names are trimmed and never empty" {
+    let s = State.new()
+    s.rename_space("  Büro  ")
+    assert s.space().name == "Büro"
+    s.rename_space("   ")
+    assert s.space().name == "Büro"
+}
+
+test "a split shows two tabs and ends when one closes" {
+    let (s, ids) = filled(3)
+    assert s.make_split(ids[0], ids[1], .SideBySide, 0)
+    assert s.visible() == [ids[0], ids[1]]
+    assert s.activate(ids[2], 0)
+    assert s.visible() == [ids[2]]
+    assert s.activate(ids[1], 0)
+    assert s.visible().len() == 2
+    assert s.close(ids[1], 0) == .Removed
+    assert s.visible() == [ids[0]]
+    assert !s.make_split(ids[0], ids[0], .Stacked, 0)
+    assert s.make_split(ids[0], ids[2], .Stacked, 0)
+    assert s.unsplit(0) && !s.unsplit(0)
+}
+
+test "stepping wraps over all sections" {
+    let (s, ids) = filled(3)
+    assert s.move_tab(ids[2], .Essential, 0)
+    assert s.activate(ids[2], 0)
+    s.step(-1, 0)
+    assert s.active() == .Some(ids[1])
+    s.step(1, 0)
+    assert s.active() == .Some(ids[2])
+}
+
+test "only loaded tabs off screen become idle" {
+    let (s, ids) = filled(4)
+    for i in 0..3 { s.edit(ids[i], { mut t: Tab => t.loaded = true }) }
+    assert s.make_split(ids[0], ids[1], .SideBySide, 100)
+    assert s.idle(1000, 60) == [ids[2]]
+    assert s.idle(1000, 0) == []
+    assert s.next_idle_at(60) == .Some(60)
+    assert s.next_idle_at(0) is .None
+}
+
+test "idle time starts when the tab leaves the screen" {
+    let (s, ids) = filled(2)
+    for id in ids { s.edit(id, { mut t: Tab => t.loaded = true }) }
+    assert s.activate(ids[1], 5_000)
+    assert s.idle(5_059, 60) == []
+    assert s.idle(5_060, 60) == [ids[0]]
+    assert s.next_idle_at(60) == .Some(5_060)
+    let _ = s.add_space("Work", 9_000)
+    assert s.idle(9_060, 60).len() == 2
+}
+
+test "repair survives bad input" {
+    let (s, ids) = filled(3)
+    let copy = s.spaces[0].tabs[0].clone()
+    s.spaces[0].tabs.push(copy)
+    s.spaces[0].tabs[1].url = "javascript:alert(1)"
+    s.spaces[0].active = .Some(999)
+    s.spaces[0].splits.push(Split { first: 1, second: 999, axis: .Stacked, ratio: 7.0 })
+    s.current = 42
+    s.next_id = 0
+    s.sidebar_width = 1.0e9
+    s.window = .Some(Frame { x: 0.0, y: 0.0, w: 5.0, h: 900.0 })
+    s.repair()
+    assert listed(s) == [ids[0], ids[2]]
+    assert s.active() == .Some(ids[0])
+    assert s.space().splits.len() == 0
+    assert s.sidebar_width == MAX_SIDEBAR && s.window is .None
+    let new = s.open("https://new.example/", .None, false, 0)
+    assert !ids.contains(new) && new != s.spaces[0].id
+    s.spaces.clear()
+    s.repair()
+    assert s.spaces.len() == 1
+}
+
+test "a tab without a title shows its address" {
+    let (s, ids) = filled(1)
+    if s.tab(ids[0]) is .Some(t) { assert t.label() == "https://0.example/" } else { assert false }
+    s.edit(ids[0], { mut t: Tab => t.title = "Zero" })
+    if s.tab(ids[0]) is .Some(t) { assert t.label() == "Zero" } else { assert false }
+}

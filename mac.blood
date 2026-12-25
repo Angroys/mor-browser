@@ -1,0 +1,449 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// AppKit and WebKit, called straight from Blood.
+///
+/// Objective-C calls back into the `@c_fn` functions in `callbacks.blood`. They hold no state:
+/// each posts an application event, which the main loop picks up like a key press. So the
+/// browser's state is owned by one Blood function and nothing changes it from the side.
+namespace browser.mac
+
+/// An Objective-C object. Copying it does not retain it: `objc.Id` and `objc.Retained` are linear
+/// and cannot be kept in lists or compared with what a callback was given, so ownership is by hand.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+/// Identifies an object that may be gone. Compare it; nothing turns it back into an object.
+@derive(Copy, Eq, Show)
+pub struct Address { priv at: i64 }
+
+pub fn Obj.address(a: Obj) -> Address { Address { at: a.raw.to_i64() } }
+
+/// What an event from a callback is about.
+@derive(Copy)
+pub enum Note {
+    /// The tag of a menu item or button.
+    Click(i64)
+    MiddleClick(i64)
+    RightClick(i64)
+    /// Return was pressed in the address field.
+    Entered
+    /// The page in a web view changed: title, address or progress.
+    Page(Address)
+    /// The process that showed the page ended.
+    Crashed(Address)
+    /// No sound or video is playing in the page.
+    Silent(Address)
+    /// Nothing is typed into the page either, so it can be unloaded.
+    Unused(Address)
+    /// An address wanted in a new tab, as a retained NSString that the receiver releases.
+    Open { url: Obj, page: Address }
+    OpenBehind { url: Obj, page: Address }
+    /// A page did not load; the retained NSError is released by the receiver.
+    Failed { error: Obj, page: Address }
+    Resized
+    HideWindow
+    ShowWindow
+}
+
+/// Added to the subtype of our own events, to tell them from others.
+const MARK: i16 = 0x4d00
+const APPLICATION_DEFINED: u64 = 15
+
+fn pack(n: Note) -> (i16, i64, i64) {
+    match n {
+        .Click(tag) => (1, tag, 0)
+        .MiddleClick(tag) => (2, tag, 0)
+        .RightClick(tag) => (3, tag, 0)
+        .Entered => (4, 0, 0)
+        .Page(p) => (5, p.at, 0)
+        .Crashed(p) => (6, p.at, 0)
+        .Unused(p) => (7, p.at, 0)
+        .Open { url, page } => (8, page.at, url.raw.to_i64())
+        .OpenBehind { url, page } => (9, page.at, url.raw.to_i64())
+        .Failed { error, page } => (10, page.at, error.raw.to_i64())
+        .Resized => (11, 0, 0)
+        .HideWindow => (12, 0, 0)
+        .ShowWindow => (13, 0, 0)
+        .Silent(p) => (14, p.at, 0)
+    }
+}
+
+fn unpack(kind: i16, a: i64, b: i64) -> Option<Note> {
+    let page = Address { at: a }
+    let o = Obj { raw: b.to_u64() }
+    if kind < 1 || kind > 14 || (kind >= 8 && kind <= 10 && b == 0) { return .None }
+    .Some(match kind {
+        1 => .Click(a)
+        2 => .MiddleClick(a)
+        3 => .RightClick(a)
+        4 => .Entered
+        5 => .Page(page)
+        6 => .Crashed(page)
+        7 => .Unused(page)
+        8 => .Open { url: o, page }
+        9 => .OpenBehind { url: o, page }
+        10 => .Failed { error: o, page }
+        11 => .Resized
+        12 => .HideWindow
+        13 => .ShowWindow
+        _ => .Silent(page)
+    })
+}
+
+pub fn post(n: Note) needs { Kit } {
+    let (kind, a, b) = pack(n)
+    let e = Kit.event_new(Kit.event_class(), APPLICATION_DEFINED, move objc.CgPoint.zero(), 0, 0.0, 0, .None, MARK + kind, a, b)
+    if e is .Some(e) { Kit.app_post(Kit.app(Kit.app_class()), e, false) }
+}
+
+/// What a callback posted, or `None` for an event that belongs to AppKit.
+pub fn note(e: Obj) -> Option<Note> needs { Kit } {
+    if Kit.event_type(e) != APPLICATION_DEFINED { return .None }
+    let subtype = Kit.event_subtype(e)
+    if subtype < MARK { return .None }
+    unpack(subtype - MARK, Kit.event_data1(e), Kit.event_data2(e))
+}
+
+/// Every message the browser sends. Names follow the selectors.
+pub extern service Kit {
+    fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: Obj) = "objc_autoreleasePoolPop"
+    fn class_pair(parent: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<objc.ObjcClass> = "objc_allocateClassPair"
+    fn class_register(c: objc.ObjcClass) = "objc_registerClassPair"
+    fn class_method(c: objc.ObjcClass, name: objc.ObjcSel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+
+    @objc_class("NSObject") fn object_class() -> objc.ObjcClass
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSData") fn data_class() -> objc.ObjcClass
+    @objc_class("NSNumber") fn number_class() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_class() -> objc.ObjcClass
+    @objc_class("NSURLRequest") fn request_class() -> objc.ObjcClass
+    @objc_class("NSDate") fn date_class() -> objc.ObjcClass
+    @objc_class("NSApplication") fn app_class() -> objc.ObjcClass
+    @objc_class("NSEvent") fn event_class() -> objc.ObjcClass
+    @objc_class("NSWindow") fn window_class() -> objc.ObjcClass
+    @objc_class("NSView") fn view_class() -> objc.ObjcClass
+    @objc_class("NSVisualEffectView") fn effect_class() -> objc.ObjcClass
+    @objc_class("NSScrollView") fn scroll_class() -> objc.ObjcClass
+    @objc_class("NSButton") fn button_class() -> objc.ObjcClass
+    @objc_class("NSTextField") fn field_class() -> objc.ObjcClass
+    @objc_class("NSBox") fn box_class() -> objc.ObjcClass
+    @objc_class("NSColor") fn color_class() -> objc.ObjcClass
+    @objc_class("NSImage") fn image_class() -> objc.ObjcClass
+    @objc_class("NSMenu") fn menu_class() -> objc.ObjcClass
+    @objc_class("NSMenuItem") fn item_class() -> objc.ObjcClass
+    @objc_class("NSAlert") fn alert_class() -> objc.ObjcClass
+    @objc_class("NSPasteboard") fn pasteboard_class() -> objc.ObjcClass
+    @objc_class("WKWebView") fn web_class() -> objc.ObjcClass
+    @objc_class("WKWebViewConfiguration") fn configuration_class() -> objc.ObjcClass
+    @objc_class("WKWebsiteDataStore") fn store_class() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("new") fn new(c: objc.ObjcClass) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("isKindOfClass:") fn is_kind(o: Obj, c: objc.ObjcClass) -> bool
+    @objc("boolValue") fn number_bool(o: Obj) -> bool
+
+    @objc("initWithBytes:length:encoding:") fn string_init(o: Obj, @ptr bytes: [u8], len: u64, encoding: u64) -> Option<Obj>
+    @objc("UTF8String") fn string_text(o: Obj) -> Option<str>
+    @objc("base64EncodedStringWithOptions:") fn data_base64(o: Obj, options: u64) -> Obj
+    @objc("initWithBase64EncodedString:options:") fn data_init(o: Obj, text: Obj, options: u64) -> Option<Obj>
+    @objc("URLWithString:") fn url_new(c: objc.ObjcClass, text: Obj) -> Option<Obj>
+    @objc("absoluteString") fn url_text(u: Obj) -> Option<Obj>
+    @objc("requestWithURL:") fn request_new(c: objc.ObjcClass, url: Obj) -> Obj
+    @objc("URL") fn url(o: Obj) -> Option<Obj>
+    @objc("dateWithTimeIntervalSinceNow:") fn date_in(c: objc.ObjcClass, seconds: f64) -> Obj
+    @objc("code") fn error_code(e: Obj) -> i64
+    @objc("localizedDescription") fn error_text(e: Obj) -> Obj
+    @objc("userInfo") fn error_info(e: Obj) -> Obj
+    @objc("objectForKey:") fn dictionary_get(d: Obj, key: Obj) -> Option<Obj>
+
+    @objc("sharedApplication") fn app(c: objc.ObjcClass) -> Obj
+    @objc("setActivationPolicy:") fn app_policy(a: Obj, policy: i64) -> bool
+    @objc("activationPolicy") fn app_policy_now(a: Obj) -> i64
+    @objc("isActive") fn app_active(a: Obj) -> bool
+    @objc("finishLaunching") fn app_launch(a: Obj)
+    @objc("activateIgnoringOtherApps:") fn app_activate(a: Obj, force: bool)
+    @objc("setDelegate:") fn set_delegate(a: Obj, d: Option<Obj>)
+    @objc("setMainMenu:") fn app_menu(a: Obj, menu: Obj)
+    @objc("mainMenu") fn app_menu_now(a: Obj) -> Obj
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn app_next(a: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("sendEvent:") fn app_send(a: Obj, e: Obj)
+    @objc("updateWindows") fn app_update(a: Obj)
+    @objc("postEvent:atStart:") fn app_post(a: Obj, e: Obj, start: bool)
+
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn event_new(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
+    @objc("eventWithCGEvent:") fn event_from(c: objc.ObjcClass, e: Obj) -> Option<Obj>
+    /// A key press as the keyboard would make it, with the characters of the current layout.
+    fn key_new(source: Option<Obj>, code: u16, down: bool) -> Option<Obj> = "CGEventCreateKeyboardEvent"
+    fn key_flags(e: Obj, flags: u64) = "CGEventSetFlags"
+    fn cf_release(o: Obj) = "CFRelease"
+    @objc("type") fn event_type(e: Obj) -> u64
+    @objc("subtype") fn event_subtype(e: Obj) -> i16
+    @objc("data1") fn event_data1(e: Obj) -> i64
+    @objc("data2") fn event_data2(e: Obj) -> i64
+    @objc("mouseLocation") fn mouse(c: objc.ObjcClass) -> objc.CgPoint
+
+    @objc("initWithContentRect:styleMask:backing:defer:") fn window_init(w: Obj, move r: objc.CgRect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setTitle:") fn set_title(o: Obj, text: Obj)
+    @objc("setTitleVisibility:") fn window_title(w: Obj, visibility: i64)
+    @objc("setTitlebarAppearsTransparent:") fn window_transparent(w: Obj, on: bool)
+    @objc("setMovableByWindowBackground:") fn window_movable(w: Obj, on: bool)
+    @objc("setReleasedWhenClosed:") fn window_released(w: Obj, on: bool)
+    @objc("setMinSize:") fn window_min(w: Obj, move size: objc.CgSize)
+    @objc("setContentView:") fn window_content(w: Obj, v: Obj)
+    @objc("center") fn window_center(w: Obj)
+    @objc("isVisible") fn window_visible(w: Obj) -> bool
+    @objc("performClose:") fn window_close(w: Obj, sender: Option<Obj>)
+    @objc("setFrame:display:") fn window_frame(w: Obj, move r: objc.CgRect, display: bool)
+    @objc("makeKeyAndOrderFront:") fn window_show(w: Obj, sender: Option<Obj>)
+    @objc("orderOut:") fn window_hide(w: Obj, sender: Option<Obj>)
+    @objc("makeFirstResponder:") fn window_focus(w: Obj, v: Option<Obj>) -> bool
+    @objc("performKeyEquivalent:") fn key(o: Obj, e: Obj) -> bool
+
+    @objc("initWithFrame:") fn view_init(v: Obj, move r: objc.CgRect) -> Obj
+    @objc("frame") fn frame(v: Obj) -> objc.CgRect
+    @objc("setFrame:") fn set_frame(v: Obj, move r: objc.CgRect)
+    @objc("superview") fn view_parent(v: Obj) -> Option<Obj>
+    @objc("hitTest:") fn view_hit(v: Obj, move at: objc.CgPoint) -> Option<Obj>
+    @objc("convertPoint:toView:") fn view_convert(v: Obj, move at: objc.CgPoint, to: Option<Obj>) -> objc.CgPoint
+    @objc("addSubview:") fn view_add(v: Obj, child: Obj)
+    @objc("removeFromSuperview") fn view_remove(v: Obj)
+    @objc("setHidden:") fn set_hidden(v: Obj, on: bool)
+    @objc("isHidden") fn hidden(v: Obj) -> bool
+    @objc("setAutoresizingMask:") fn view_resizing(v: Obj, mask: u64)
+    @objc("setWantsLayer:") fn view_layered(v: Obj, on: bool)
+    @objc("layer") fn view_layer(v: Obj) -> Option<Obj>
+    @objc("setCornerRadius:") fn set_radius(o: Obj, r: f64)
+    @objc("cornerRadius") fn radius(o: Obj) -> f64
+    @objc("setMasksToBounds:") fn layer_mask(l: Obj, on: bool)
+    @objc("setToolTip:") fn set_tip(v: Obj, text: Obj)
+    @objc("setAccessibilityLabel:") fn set_label(v: Obj, text: Obj)
+    @objc("setMaterial:") fn effect_material(v: Obj, material: i64)
+
+    @objc("setDocumentView:") fn scroll_document(v: Obj, d: Obj)
+    @objc("setHasVerticalScroller:") fn scroll_bar(v: Obj, on: bool)
+    @objc("setAutohidesScrollers:") fn scroll_autohide(v: Obj, on: bool)
+    @objc("setDrawsBackground:") fn set_background(v: Obj, on: bool)
+
+    @objc("setTarget:") fn set_target(o: Obj, target: Option<Obj>)
+    @objc("setAction:") fn set_action(o: Obj, action: objc.ObjcSel)
+    @objc("setTag:") fn set_tag(o: Obj, tag: i64)
+    @objc("tag") fn tag(o: Obj) -> i64
+    @objc("title") fn title(o: Obj) -> Option<Obj>
+    @objc("setBordered:") fn set_bordered(o: Obj, on: bool)
+    @objc("setEnabled:") fn set_enabled(o: Obj, on: bool)
+    @objc("setButtonType:") fn button_type(b: Obj, kind: u64)
+    @objc("setImage:") fn button_image(b: Obj, image: Option<Obj>)
+    @objc("setImagePosition:") fn button_image_position(b: Obj, position: u64)
+    @objc("setAlignment:") fn button_alignment(b: Obj, alignment: i64)
+    @objc("setLineBreakMode:") fn button_break(b: Obj, mode: u64)
+    @objc("performClick:") fn button_click(b: Obj, sender: Option<Obj>)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn image_symbol(c: objc.ObjcClass, name: Obj, about: Option<Obj>) -> Option<Obj>
+
+    @objc("setStringValue:") fn field_set(f: Obj, text: Obj)
+    @objc("stringValue") fn field_text(f: Obj) -> Obj
+    @objc("setPlaceholderString:") fn field_placeholder(f: Obj, text: Obj)
+    @objc("setBezelStyle:") fn field_bezel(f: Obj, style: u64)
+    @objc("selectText:") fn field_select(f: Obj, sender: Option<Obj>)
+    @objc("currentEditor") fn field_editor(f: Obj) -> Option<Obj>
+    @objc("cell") fn field_cell(f: Obj) -> Obj
+    @objc("setSendsActionOnEndEditing:") fn cell_ends(c: Obj, on: bool)
+    @objc("setScrollable:") fn cell_scrollable(c: Obj, on: bool)
+
+    @objc("setBoxType:") fn box_type(b: Obj, kind: u64)
+    @objc("setBorderWidth:") fn box_border(b: Obj, width: f64)
+    @objc("setFillColor:") fn box_fill(b: Obj, color: Obj)
+    @objc("quaternaryLabelColor") fn color_quaternary(c: objc.ObjcClass) -> Obj
+
+    @objc("initWithTitle:") fn menu_init(m: Obj, title: Obj) -> Obj
+    @objc("addItem:") fn menu_add(m: Obj, item: Obj)
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn menu_popup(m: Obj, item: Option<Obj>, move at: objc.CgPoint, view: Option<Obj>) -> bool
+    @objc("initWithTitle:action:keyEquivalent:") fn item_init(i: Obj, title: Obj, action: objc.ObjcSel, key: Obj) -> Obj
+    @objc("separatorItem") fn item_separator(c: objc.ObjcClass) -> Obj
+    @objc("setKeyEquivalentModifierMask:") fn item_flags(i: Obj, flags: u64)
+    @objc("setSubmenu:") fn item_submenu(i: Obj, m: Obj)
+
+    @objc("setMessageText:") fn alert_text(a: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn alert_button(a: Obj, text: Obj) -> Obj
+    @objc("setAccessoryView:") fn alert_view(a: Obj, v: Obj)
+    @objc("runModal") fn alert_run(a: Obj) -> i64
+    @objc("generalPasteboard") fn pasteboard(c: objc.ObjcClass) -> Obj
+    @objc("clearContents") fn pasteboard_clear(p: Obj) -> i64
+    @objc("setString:forType:") fn pasteboard_set(p: Obj, text: Obj, kind: Obj) -> bool
+
+    @objc("defaultDataStore") fn store_default(c: objc.ObjcClass) -> Obj
+    @objc("nonPersistentDataStore") fn store_memory(c: objc.ObjcClass) -> Obj
+    @objc("setWebsiteDataStore:") fn configuration_store(c: Obj, store: Obj)
+    @objc("setApplicationNameForUserAgent:") fn configuration_agent(c: Obj, name: Obj)
+    @objc("setMediaTypesRequiringUserActionForPlayback:") fn configuration_media(c: Obj, kinds: u64)
+    @objc("preferences") fn configuration_preferences(c: Obj) -> Obj
+    @objc("setJavaScriptCanOpenWindowsAutomatically:") fn preferences_windows(p: Obj, on: bool)
+    @objc("setElementFullscreenEnabled:") fn preferences_fullscreen(p: Obj, on: bool)
+    @objc("setInactiveSchedulingPolicy:") fn preferences_inactive(p: Obj, policy: i64)
+    @objc("initWithFrame:configuration:") fn web_init(w: Obj, move r: objc.CgRect, configuration: Obj) -> Obj
+    @objc("setNavigationDelegate:") fn web_navigation(w: Obj, d: Option<Obj>)
+    @objc("setUIDelegate:") fn web_interface(w: Obj, d: Option<Obj>)
+    @objc("setAllowsBackForwardNavigationGestures:") fn web_gestures(w: Obj, on: bool)
+    @objc("setAllowsMagnification:") fn web_magnification(w: Obj, on: bool)
+    @objc("loadRequest:") fn web_load(w: Obj, request: Obj) -> Option<Obj>
+    @objc("loadSimulatedRequest:responseHTMLString:") fn web_simulate(w: Obj, request: Obj, html: Obj) -> Option<Obj>
+    @objc("isLoading") fn web_loading(w: Obj) -> bool
+    @objc("canGoBack") fn web_can_back(w: Obj) -> bool
+    @objc("canGoForward") fn web_can_forward(w: Obj) -> bool
+    @objc("goBack") fn web_back(w: Obj) -> Option<Obj>
+    @objc("goForward") fn web_forward(w: Obj) -> Option<Obj>
+    @objc("reload") fn web_reload(w: Obj) -> Option<Obj>
+    @objc("reloadFromOrigin") fn web_reload_all(w: Obj) -> Option<Obj>
+    @objc("stopLoading") fn web_stop(w: Obj)
+    @objc("pageZoom") fn web_zoom(w: Obj) -> f64
+    @objc("setPageZoom:") fn web_set_zoom(w: Obj, zoom: f64)
+    @objc("interactionState") fn web_state(w: Obj) -> Option<Obj>
+    @objc("setInteractionState:") fn web_set_state(w: Obj, state: Obj)
+    @objc("addObserver:forKeyPath:options:context:") fn observe(o: Obj, by: Obj, key: Obj, options: u64, context: Option<Obj>)
+    @objc("removeObserver:forKeyPath:") fn unobserve(o: Obj, by: Obj, key: Obj)
+    @objc("requestMediaPlaybackStateWithCompletionHandler:") fn web_media(w: Obj, done: objc.ObjcBlock<fn(i64) -> ()>)
+    @objc("evaluateJavaScript:completionHandler:") fn web_eval(w: Obj, script: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc_block("repeatable") fn media_block(f: i64 -> ()) -> objc.ObjcBlock<fn(i64) -> ()>
+    @objc_block("repeatable") fn eval_block(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+
+    @objc("request") fn action_request(a: Obj) -> Obj
+    @objc("navigationType") fn action_type(a: Obj) -> i64
+    @objc("modifierFlags") fn action_flags(a: Obj) -> u64
+    @objc("buttonNumber") fn action_button(a: Obj) -> i64
+    @objc("targetFrame") fn action_target(a: Obj) -> Option<Obj>
+    @objc("isMainFrame") fn frame_main(f: Obj) -> bool
+
+    @c_symbol("mor_fire") fn at_fire() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_entered") fn at_entered() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_middle") fn at_middle() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_right") fn at_right() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_yes") fn at_yes() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>
+    @c_symbol("mor_resized") fn at_resized() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_should_close") fn at_should_close() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>
+    @c_symbol("mor_reopen") fn at_reopen() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, bool) -> bool>
+    @c_symbol("mor_changed") fn at_changed() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>, Option<Obj>, Option<Obj>, Option<Obj>) -> ()>
+    @c_symbol("mor_navigated") fn at_navigated() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Option<Obj>) -> ()>
+    @c_symbol("mor_failed") fn at_failed() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Option<Obj>, Obj) -> ()>
+    @c_symbol("mor_crashed") fn at_crashed() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("mor_decide") fn at_decide() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, Obj) -> ()>
+    @c_symbol("mor_popup") fn at_popup() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, Obj, Obj) -> Option<Obj>>
+}
+
+/// Kept apart from `Kit`, because an `@indirect` call makes its whole service unsafe.
+pub extern service Answer {
+    /// Calls a block's code: `invoke` is the word at byte 16 of the block.
+    @indirect fn call(invoke: u64, block: Obj, value: i64)
+}
+
+/// A retained NSString.
+pub fn string(s: str) -> Obj needs { Kit } {
+    let bytes: [u8] = s
+    // 4 is UTF-8; valid text always converts.
+    Kit.string_init(Kit.alloc(Kit.string_class()), bytes, s.len(), 4) ?? Kit.new(Kit.string_class())
+}
+
+/// Calls `f` with a temporary NSString.
+pub fn with_string<R>(s: str, f: Obj -> R) -> R needs { Kit } {
+    let o = string(s)
+    let r = f(o)
+    Kit.release(o)
+    r
+}
+
+pub fn text(o: Option<Obj>) -> str needs { Kit } {
+    if o is .Some(o) { Kit.string_text(o) ?? "" } else { "" }
+}
+
+/// The address of a web view or request.
+pub fn url_of(o: Obj) -> str needs { Kit } {
+    if Kit.url(o) is .Some(u) { text(Kit.url_text(u)) } else { "" }
+}
+
+/// A request for `address`, if NSURL accepts it.
+pub fn request(address: str) -> Option<Obj> needs { Kit } {
+    let u = with_string(address) { s => Kit.url_new(Kit.url_class(), s) }
+    if u is .Some(u) { .Some(Kit.request_new(Kit.request_class(), u)) } else { .None }
+}
+
+pub fn selector(name: str) -> objc.ObjcSel needs { objc.Runtime } {
+    provide { std.mem.Arena } {
+        objc.Runtime.sel_register(std.ffi.CStr.from_str(name) ?? std.ffi.cstr_static("none"))
+    }
+}
+
+/// A new class; `None` if the name is taken.
+fn class(parent: objc.ObjcClass, name: str) -> Option<objc.ObjcClass> needs { Kit } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(name)) is .Ok(n) { Kit.class_pair(parent, n, 0) } else { .None }
+    }
+}
+
+fn method<F>(c: objc.ObjcClass, name: str, code: std.ffi.CFn<F>, types: str) needs { Kit, objc.Runtime } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(types)) is .Ok(t) { let _ = Kit.class_method(c, selector(name), code.raw(), t) }
+    }
+}
+
+/// The three classes the browser adds.
+@derive(Copy)
+pub struct Classes {
+    /// Receives everything AppKit and WebKit report.
+    pub delegate: objc.ObjcClass
+    /// A view measured from its top left corner.
+    pub view: objc.ObjcClass
+    /// A button that also reports middle and right clicks.
+    pub button: objc.ObjcClass
+}
+
+pub fn classes() -> Option<Classes> needs { Kit, objc.Runtime } {
+    let .Some(d) = class(Kit.object_class(), "MorDelegate") else { return .None }
+    method(d, "fire:", Kit.at_fire(), "v@:@")
+    method(d, "entered:", Kit.at_entered(), "v@:@")
+    method(d, "windowDidResize:", Kit.at_resized(), "v@:@")
+    method(d, "windowDidMove:", Kit.at_resized(), "v@:@")
+    method(d, "windowShouldClose:", Kit.at_should_close(), "B@:@")
+    method(d, "applicationShouldHandleReopen:hasVisibleWindows:", Kit.at_reopen(), "B@:@B")
+    method(d, "observeValueForKeyPath:ofObject:change:context:", Kit.at_changed(), "v@:@@@^v")
+    method(d, "webView:didStartProvisionalNavigation:", Kit.at_navigated(), "v@:@@")
+    method(d, "webView:didCommitNavigation:", Kit.at_navigated(), "v@:@@")
+    method(d, "webView:didFinishNavigation:", Kit.at_navigated(), "v@:@@")
+    method(d, "webView:didFailNavigation:withError:", Kit.at_failed(), "v@:@@@")
+    method(d, "webView:didFailProvisionalNavigation:withError:", Kit.at_failed(), "v@:@@@")
+    method(d, "webViewWebContentProcessDidTerminate:", Kit.at_crashed(), "v@:@")
+    method(d, "webView:decidePolicyForNavigationAction:decisionHandler:", Kit.at_decide(), "v@:@@@?")
+    method(d, "webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", Kit.at_popup(), "@@:@@@@")
+    Kit.class_register(d)
+
+    let .Some(v) = class(Kit.view_class(), "MorView") else { return .None }
+    method(v, "isFlipped", Kit.at_yes(), "B@:")
+    Kit.class_register(v)
+
+    let .Some(b) = class(Kit.button_class(), "MorButton") else { return .None }
+    method(b, "otherMouseUp:", Kit.at_middle(), "v@:@")
+    method(b, "rightMouseDown:", Kit.at_right(), "v@:@")
+    Kit.class_register(b)
+    .Some(Classes { delegate: d, view: v, button: b })
+}
+
+test "notes survive the trip through an event" {
+    let page = Address { at: 9 }
+    let url = Obj { raw: 5 }
+    let all: Vec<Note> = [
+        .Click(3), .MiddleClick(4), .RightClick(-1), .Entered, .Page(page), .Crashed(page), .Unused(page)
+        .Open { url, page }, .OpenBehind { url, page }, .Failed { error: url, page }, .Resized, .HideWindow, .ShowWindow, .Silent(page)
+    ]
+    for i in 0..all.len() {
+        let (kind, a, b) = pack(all[i])
+        assert kind.to_u64() == i + 1
+        let .Some(back) = unpack(kind, a, b) else { assert false; continue }
+        assert pack(back) == (kind, a, b)
+    }
+    assert unpack(0, 1, 1) is .None && unpack(15, 1, 1) is .None
+    assert unpack(8, 1, 0) is .None
+}

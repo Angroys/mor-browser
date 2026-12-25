@@ -1,0 +1,113 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// Turns typed text into an address or a search, and decides which addresses may load.
+namespace browser.address
+
+pub const DEFAULT_SEARCH: str = "https://duckduckgo.com/?q={}"
+
+/// The normalized address, or `None` if a tab may not hold it.
+pub fn web(text: str) -> Option<str> {
+    if text == "about:blank" { return .Some(text.clone()) }
+    try {
+        let u = std.url.parse(text)?
+        if (u.scheme == "http" || u.scheme == "https") && u.host.len() > 0 { .Some(u.text.clone()) } else { .None }
+    } catch { std.Malformed { .. } => .None }
+}
+
+pub fn is_web(text: str) -> bool { web(text) is .Some(_) }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_port(s: str) -> bool { (std.num.parse_u64(s) ?? 65536) < 65536 }
+
+/// Four numbers from 0 to 255; shorter forms such as `3.14` are searches.
+fn is_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts { if p.len() > 3 || (std.num.parse_u64(p) ?? 256) > 255 { return false } }
+    true
+}
+
+fn is_local(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || is_ipv4(host) || host.starts_with("[")
+}
+
+/// A name with a dot and a last part that could be a top-level domain.
+fn is_dotted(host: str) -> bool {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    let parts = host[0..end].clone().split(".")
+    if parts.len() < 2 { return false }
+    let tld = parts[parts.len() - 1].clone()
+    if tld.len() < 2 { return false }
+    for i in 0..tld.len() { if !is_digit(tld.byte(i)) { return true } }
+    false
+}
+
+fn has_space(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' { return true } }
+    false
+}
+
+/// What to open for `input`; `None` when it is empty. `{}` in `search` stands for the words.
+pub fn resolve(input: str, search: str) -> Option<str> {
+    let text = input.trim()
+    if text.len() == 0 { return .None }
+    if web(text) is .Some(u) { return .Some(u.clone()) }
+    if !has_space(text) && !text.contains("://") {
+        let end: u64 = 0
+        while end < text.len() && text.byte(end) != '/' && text.byte(end) != '?' && text.byte(end) != '#' { end += 1 }
+        let authority = text[0..end].clone()
+        let colon = authority.len()
+        for i in 0..authority.len() { if authority.byte(i) == ':' { colon = i } }
+        let host = if colon < authority.len() && is_port(authority[colon + 1..].clone()) { authority[0..colon].clone() } else { authority.clone() }
+        let local = is_local(host)
+        if !authority.contains("@") && (local || is_dotted(host)) {
+            let scheme = if local { "http" } else { "https" }
+            if web("$scheme://$text") is .Some(u) { return .Some(u.clone()) }
+        }
+    }
+    let query = ""
+    std.url.encode_form(mut query, text)
+    .Some(search.replace("{}", query))
+}
+
+/// The host without `www.`, or the whole address when there is no host.
+pub fn short(text: str) -> str {
+    try {
+        let u = std.url.parse(text)?
+        if u.host.len() == 0 { text.clone() }
+        else if u.host.starts_with("www.") { u.host[4..].clone() }
+        else { u.host.clone() }
+    } catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn r(s: str) -> str { resolve(s, DEFAULT_SEARCH) ?? "nothing" }
+
+test "addresses" {
+    assert r("example.com") == "https://example.com/"
+    assert r(" http://example.com/a b ") == "http://example.com/a%20b"
+    assert r("example.com:8080/x?q=1") == "https://example.com:8080/x?q=1"
+    assert r("localhost:3000") == "http://localhost:3000/"
+    assert r("127.0.0.1/a") == "http://127.0.0.1/a"
+    assert r("[::1]:80") == "http://[::1]/"
+    assert r("about:blank") == "about:blank"
+    assert resolve("  ", DEFAULT_SEARCH) is .None
+}
+
+test "searches" {
+    assert r("rust & cargo") == "https://duckduckgo.com/?q=rust+%26+cargo"
+    assert r("rust") == "https://duckduckgo.com/?q=rust"
+    assert r("3.14") == "https://duckduckgo.com/?q=3.14"
+    assert r("what is example.com") == "https://duckduckgo.com/?q=what+is+example.com"
+    let odd: Vec<str> = ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "a@b.example", "a.b:99999"]
+    for s in odd { assert r(s).starts_with("https://duckduckgo.com/?q=") }
+}
+
+test "short names" {
+    assert short("https://www.example.com/x") == "example.com"
+    assert short("about:blank") == "about:blank"
+    assert short("not an address") == "not an address"
+}

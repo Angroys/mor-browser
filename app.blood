@@ -1,0 +1,483 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// The browser's state and what every command does to it.
+namespace browser.app
+
+/// What a button or menu item asks for. An id of 0 means the active tab.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    NewTab
+    Select(u64)
+    Close(u64)
+    Remove(u64)
+    Reopen
+    Duplicate(u64)
+    CloseUnpinned
+    EditAddress
+    CopyAddress(u64)
+    Reload
+    ReloadAll
+    Back
+    Forward
+    Zoom(i64)
+    Compact
+    Pin(u64)
+    Essential(u64)
+    Unload(u64)
+    NextTab
+    PreviousTab
+    NthTab(u64)
+    SplitSide
+    SplitStacked
+    SplitWith(u64)
+    Unsplit
+    NewSpace
+    RenameSpace
+    DeleteSpace
+    NextSpace
+    PreviousSpace
+    NthSpace(u64)
+    GoSpace(u64)
+    SendTo { tab: u64, space: u64 }
+    SpaceMenu
+    Quit
+}
+
+/// A live web view.
+@derive(Copy)
+pub struct Web { pub id: u64, pub view: browser.mac.Obj, crashes: u64 = 0 }
+
+pub struct App {
+    pub dir: str
+    pub settings: browser.session.Settings
+    pub state: browser.model.State
+    pub ui: browser.ui.Ui
+    pub webs: Vec<Web> = []
+    /// Tags of buttons and menu items are positions in this list, which only grows.
+    pub actions: Vec<Action> = []
+    /// The interface no longer matches the state.
+    stale: bool = true
+    /// The address field has the cursor.
+    editing: bool = false
+    /// Second at which the session is written.
+    pub save_at: Option<u64> = .None
+    pub done: bool = false
+}
+
+const KEYS: [str; 3] = ["title", "URL", "loading"]
+/// Pages whose process keeps ending are not reloaded for ever.
+const MAX_CRASHES: u64 = 3
+const SAVE_DELAY: u64 = 2
+
+/// True when a text field holds something its page did not put there.
+const EDITED: str = r#"[...document.querySelectorAll('input,textarea')].some(e =>
+  !['hidden','checkbox','radio','submit','button'].includes(e.type) && e.value !== e.defaultValue)"#
+
+pub fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// The tag that stands for an action.
+pub fn App.tag(mut a: App, act: Action) -> i64 {
+    let at = a.actions.find_index { x => x == act }
+    if at is .Some(i) { return i.to_i64() }
+    a.actions.push(act)
+    (a.actions.len() - 1).to_i64()
+}
+
+fn App.action(a: App, tag: i64) -> Option<Action> {
+    if tag < 0 { .None } else { a.actions.get_cloned(tag.to_u64()) }
+}
+
+/// The state changed: redraw soon and save a little later.
+fn App.touch(mut a: App) needs { std.sys.Clock } {
+    a.stale = true
+    if a.save_at is .None { a.save_at = .Some(now() + SAVE_DELAY) }
+}
+
+pub fn App.web(a: App, id: u64) -> Option<Web> {
+    for w in a.webs { if w.id == id { return .Some(w) } }
+    .None
+}
+
+fn App.web_at(a: App, page: browser.mac.Address) -> Option<Web> {
+    for w in a.webs { if w.view.address() == page { return .Some(w) } }
+    .None
+}
+
+/// Text from a page made safe for the browser's own interface: no control characters, and no
+/// direction overrides, which can make an address read as something else.
+fn plain(s: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == limit { break }
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn load(web: Web, url: str) needs { browser.mac.Kit } {
+    if url == "about:blank" || !browser.address.is_web(url) { return }
+    if browser.mac.request(url) is .Some(r) { let _ = browser.mac.Kit.web_load(web.view, r) }
+}
+
+/// Makes the web view of a tab and shows its page, with its back/forward list if there is one.
+fn App.ensure(mut a: App, id: u64) needs { browser.mac.Kit } {
+    if a.web(id) is .Some(_) { return }
+    let url = ""
+    let history: Option<str> = .None
+    if a.state.tab(id) is .Some(t) {
+        url = t.url.clone()
+        history = t.history.clone()
+    } else { return }
+    let web = Web { id, view: a.ui.web_view() }
+    for key in KEYS { browser.mac.with_string(key) { k => browser.mac.Kit.observe(web.view, a.ui.delegate, k, 0, .None) } }
+    a.webs.push(web)
+    if history is .Some(h) {
+        let data = browser.mac.with_string(h) { s => browser.mac.Kit.data_init(browser.mac.Kit.alloc(browser.mac.Kit.data_class()), s, 0) }
+        if data is .Some(d) {
+            browser.mac.Kit.web_set_state(web.view, d)
+            browser.mac.Kit.release(d)
+        }
+    }
+    if browser.mac.url_of(web.view).len() == 0 { load(web, url) }
+    a.state.edit(id, { mut t: browser.model.Tab => t.loaded = true; t.history = .None })
+}
+
+/// WebKit's back/forward state of a page, in base64.
+fn history(web: Web) -> Option<str> needs { browser.mac.Kit } {
+    let .Some(s) = browser.mac.Kit.web_state(web.view) else { return .None }
+    if !browser.mac.Kit.is_kind(s, browser.mac.Kit.data_class()) { return .None }
+    .Some(browser.mac.text(.Some(browser.mac.Kit.data_base64(s, 0))))
+}
+
+fn App.drop_web(mut a: App, id: u64) needs { browser.mac.Kit } {
+    let .Some(w) = a.web(id) else { return }
+    a.webs.retain { x => x.id != id }
+    browser.mac.Kit.web_navigation(w.view, .None)
+    browser.mac.Kit.web_interface(w.view, .None)
+    for key in KEYS { browser.mac.with_string(key) { k => browser.mac.Kit.unobserve(w.view, a.ui.delegate, k) } }
+    browser.mac.Kit.web_stop(w.view)
+    browser.mac.Kit.view_remove(w.view)
+    browser.mac.Kit.release(w.view)
+    a.state.edit(id, { mut t: browser.model.Tab => t.loaded = false })
+}
+
+/// Frees a page's memory. The tab stays and gets its page back when it is next shown.
+fn App.unload(mut a: App, id: u64) needs { browser.mac.Kit } {
+    let .Some(w) = a.web(id) else { return }
+    let h = history(w)
+    a.state.edit(id, { mut t: browser.model.Tab => t.history = h.clone() })
+    a.drop_web(id)
+}
+
+/// Asks whether a page can be unloaded; the answer comes as `Silent`, then `Unused`, or not at all.
+pub fn App.ask_unload(mut a: App, id: u64) needs { browser.mac.Kit, objc.BlockRuntime, std.sys.Clock } {
+    // Counts as seen now, so a page that must stay is asked again only after the same time.
+    let t = now()
+    a.state.edit(id, { mut x: browser.model.Tab => x.last_seen = t })
+    let .Some(w) = a.web(id) else { return }
+    if browser.mac.Kit.web_loading(w.view) { return }
+    let page = w.view.address()
+    let answer = browser.mac.Kit.media_block() { state =>
+        // 1 is playing.
+        if state != 1 { browser.mac.post(.Silent(page)) }
+    }
+    browser.mac.Kit.web_media(w.view, answer)
+    objc.block_release(move answer)
+}
+
+fn ask_edited(w: Web) needs { browser.mac.Kit, objc.BlockRuntime } {
+    let page = w.view.address()
+    let answer = browser.mac.Kit.eval_block() { value, _ =>
+        let edited = if value is .Some(v) { browser.mac.Kit.is_kind(v, browser.mac.Kit.number_class()) && browser.mac.Kit.number_bool(v) } else { false }
+        if !edited { browser.mac.post(.Unused(page)) }
+    }
+    browser.mac.with_string(EDITED) { s => browser.mac.Kit.web_eval(w.view, s, answer) }
+    objc.block_release(move answer)
+}
+
+/// Copies title and address from the page to its tab.
+fn App.read_page(mut a: App, w: Web) needs { browser.mac.Kit, std.sys.Clock } {
+    let url = browser.mac.url_of(w.view)
+    let title = plain(browser.mac.text(browser.mac.Kit.title(w.view)), 300)
+    if !browser.address.is_web(url) { return }
+    let same = if a.state.tab(w.id) is .Some(t) { t.url == url && t.title == title } else { true }
+    a.stale = true
+    if same { return }
+    a.state.edit(w.id, { mut t: browser.model.Tab => t.url = url.clone(); t.title = title.clone() })
+    a.touch()
+}
+
+fn show_error(w: Web, error: browser.mac.Obj, fallback: str) needs { browser.mac.Kit } {
+    let info = browser.mac.Kit.error_info(error)
+    let url = browser.mac.text(browser.mac.with_string("NSErrorFailingURLStringKey") { k => browser.mac.Kit.dictionary_get(info, k) })
+    if !browser.address.is_web(url) {
+        let found = browser.mac.with_string("NSErrorFailingURLKey") { k => browser.mac.Kit.dictionary_get(info, k) }
+        if found is .Some(u) { url = browser.mac.text(browser.mac.Kit.url_text(u)) }
+    }
+    if !browser.address.is_web(url) { url = fallback.clone() }
+    let why = plain(browser.mac.text(.Some(browser.mac.Kit.error_text(error))), 500)
+    let html = """
+        <!doctype html><meta name="color-scheme" content="light dark"><title>Cannot open ${escape(browser.address.short(url))}</title>
+        <body style="font:16px system-ui;margin:20vh auto;max-width:32em;padding:0 2em">
+        <h1 style="font-size:20px">This page did not open</h1><p>${escape(why)}</p><p style="opacity:.6">${escape(plain(url, 500))}</p>
+        """
+    if browser.mac.request(url) is .Some(r) {
+        browser.mac.with_string(html) { h => let _ = browser.mac.Kit.web_simulate(w.view, r, h) }
+    }
+}
+
+/// Opens an address in the active tab, or in a new one.
+pub fn App.go(mut a: App, url: str) needs { browser.mac.Kit, std.sys.Clock } {
+    if a.state.active() is .Some(id) {
+        a.state.edit(id, { mut t: browser.model.Tab => t.url = url.clone(); t.title = ""; t.history = .None })
+        if a.web(id) is .Some(w) { load(w, url) }
+    } else { let _ = a.state.open(url, .None, true, now()) }
+    a.touch()
+}
+
+fn App.zoom(a: App, by: i64) needs { browser.mac.Kit } {
+    let .Some(id) = a.state.active() else { return }
+    let .Some(w) = a.web(id) else { return }
+    let next = if by == 0 { 1.0 } else { browser.mac.Kit.web_zoom(w.view) + 0.1 * by.to_f64() }
+    browser.mac.Kit.web_set_zoom(w.view, std.num.clamp(next, 0.5, 3.0))
+}
+
+/// The tab below the active one, or above it.
+fn neighbour(s: browser.model.State, id: u64) -> Option<u64> {
+    let tabs = s.space().tabs
+    let .Some(i) = tabs.find_index({ t => t.id == id }) else { return .None }
+    if i + 1 < tabs.len() { .Some(tabs[i + 1].id) } else if i > 0 { .Some(tabs[i - 1].id) } else { .None }
+}
+
+fn App.split(mut a: App, axis: browser.model.Axis) needs { std.sys.Clock } {
+    let .Some(id) = a.state.active() else { return }
+    let first = id
+    let other = neighbour(a.state, id)
+    if a.state.split() is .Some(p) { first = p.first; other = .Some(p.second) }
+    if other is .Some(o) { let _ = a.state.make_split(first, o, axis, now()) }
+}
+
+/// Web views of tabs that no longer exist are dropped.
+fn App.sweep(mut a: App) needs { browser.mac.Kit } {
+    let ids = a.state.ids()
+    let gone: Vec<u64> = []
+    for w in a.webs { if !ids.contains(w.id) { gone.push(w.id) } }
+    for id in gone { a.drop_web(id) }
+}
+
+pub fn App.run(mut a: App, act: Action) needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock } {
+    let t = now()
+    let active = a.state.active() ?? 0
+    a.touch()
+    match act {
+        .NewTab => {
+            let _ = a.state.open("about:blank", .None, true, t)
+            a.refresh()
+            a.ui.edit_address()
+        }
+        .Select(id) => { let _ = a.state.activate(id, t) }
+        .Close(id) => {
+            let which = if id == 0 { active } else { id }
+            // A pinned tab goes back to its home address without its page.
+            if a.state.close(which, t) == .Reset { a.drop_web(which) }
+        }
+        .Remove(id) => a.state.remove(if id == 0 { active } else { id })
+        .Reopen => { let _ = a.state.reopen(t) }
+        .Duplicate(id) => {
+            let which = if id == 0 { active } else { id }
+            if a.state.tab(which) is .Some(tab) {
+                let url = tab.url.clone()
+                let _ = a.state.open(url, .Some(which), true, t)
+            }
+        }
+        .CloseUnpinned => { let _ = a.state.close_unpinned(t) }
+        .EditAddress => a.ui.edit_address()
+        .CopyAddress(id) => if a.state.tab(if id == 0 { active } else { id }) is .Some(tab) { browser.ui.copy_text(tab.url) }
+        .Reload => if a.web(active) is .Some(w) {
+            if browser.mac.Kit.web_loading(w.view) { browser.mac.Kit.web_stop(w.view) } else { let _ = browser.mac.Kit.web_reload(w.view) }
+        }
+        .ReloadAll => if a.web(active) is .Some(w) { let _ = browser.mac.Kit.web_reload_all(w.view) }
+        .Back => if a.web(active) is .Some(w) { let _ = browser.mac.Kit.web_back(w.view) }
+        .Forward => if a.web(active) is .Some(w) { let _ = browser.mac.Kit.web_forward(w.view) }
+        .Zoom(by) => a.zoom(by)
+        .Compact => { a.state.compact = !a.state.compact }
+        .Pin(id) => { let _ = a.state.toggle_pin(if id == 0 { active } else { id }) }
+        .Essential(id) => {
+            let which = if id == 0 { active } else { id }
+            let is_one = a.state.essentials.any({ x => x.id == which })
+            let _ = a.state.move_tab(which, if is_one { .Normal } else { .Essential }, if is_one { 0 } else { browser.model.END })
+        }
+        .Unload(id) => a.ask_unload(id)
+        .NextTab => a.state.step(1, t)
+        .PreviousTab => a.state.step(-1, t)
+        .NthTab(n) => {
+            let order = a.state.order()
+            // Cmd+9 is the last tab, as in other browsers.
+            let i = if n == 9 { order.len() } else { n }
+            if i >= 1 && i <= order.len() { let _ = a.state.activate(order[i - 1], t) }
+        }
+        .SplitSide => a.split(.SideBySide)
+        .SplitStacked => a.split(.Stacked)
+        .SplitWith(id) => { let _ = a.state.make_split(active, id, .SideBySide, t) }
+        .Unsplit => { let _ = a.state.unsplit(t) }
+        .NewSpace => { let _ = a.state.add_space("Workspace ${a.state.spaces.len() + 1}", t) }
+        .RenameSpace => if browser.ui.ask("Rename workspace", a.state.space().name) is .Some(name) { a.state.rename_space(name) }
+        .DeleteSpace => {
+            let n = a.state.space().tabs.len()
+            if n == 0 || browser.ui.confirm("Delete “${a.state.space().name}” and close its $n tabs?", "Delete") { let _ = a.state.delete_space(t) }
+        }
+        .NextSpace => a.state.step_space(1, t)
+        .PreviousSpace => a.state.step_space(-1, t)
+        .NthSpace(n) => if n >= 1 && n <= a.state.spaces.len() { let _ = a.state.switch_space(a.state.spaces[n - 1].id, t) }
+        .GoSpace(id) => { let _ = a.state.switch_space(id, t) }
+        .SendTo { tab, space } => { let _ = a.state.send_to_space(tab, space) }
+        .SpaceMenu => browser.ui.space_menu(mut a)
+        .Quit => { a.done = true }
+    }
+    a.sweep()
+    if (a.state.active() ?? 0) != active && act != .NewTab { a.focus_page() }
+}
+
+/// Gives the keyboard to the active page, which also ends typing in the address field.
+fn App.focus_page(mut a: App) needs { browser.mac.Kit, objc.Runtime } {
+    a.refresh()
+    if a.state.active() is .Some(id) && a.web(id) is .Some(w) { a.ui.focus(w.view) }
+}
+
+/// Reacts to something a callback posted.
+fn App.receive(mut a: App, n: browser.mac.Note) needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock } {
+    match n {
+        .Click(tag) => if a.action(tag) is .Some(act) { a.run(act) }
+        .MiddleClick(tag) => if a.action(tag) is .Some(.Select(id)) { a.run(.Close(id)) }
+        .RightClick(tag) => match a.action(tag) {
+            .Some(.Select(id)) => browser.ui.tab_menu(mut a, id)
+            .Some(.SpaceMenu) | .Some(.GoSpace(_)) => browser.ui.space_menu(mut a)
+            _ => {}
+        }
+        .Entered => {
+            let typed = a.ui.typed_address()
+            if browser.address.resolve(typed, a.settings.search) is .Some(url) {
+                a.go(url)
+                a.focus_page()
+            }
+        }
+        .Page(p) => if a.web_at(p) is .Some(w) { a.read_page(w) }
+        .Crashed(p) => if a.web_at(p) is .Some(w) {
+            for x in mut a.webs { if x.id == w.id { x.crashes += 1 } }
+            if !a.state.visible().contains(w.id) { a.drop_web(w.id) }
+            else if w.crashes < MAX_CRASHES { let _ = browser.mac.Kit.web_reload(w.view) }
+            a.stale = true
+        }
+        .Silent(p) => if a.web_at(p) is .Some(w) { ask_edited(w) }
+        .Unused(p) => if a.web_at(p) is .Some(w) && !a.state.visible().contains(w.id) {
+            a.unload(w.id)
+            a.touch()
+        }
+        .Open { url, page } => a.adopt(url, page, true)
+        .OpenBehind { url, page } => a.adopt(url, page, false)
+        .Failed { error, page } => {
+            if a.web_at(page) is .Some(w) {
+                let url = if a.state.tab(w.id) is .Some(tab) { tab.url.clone() } else { "" }
+                show_error(w, error, url)
+            }
+            browser.mac.Kit.release(error)
+        }
+        .Resized => {
+            a.state.window = .Some(a.ui.window_frame())
+            a.touch()
+        }
+        .HideWindow => a.ui.hide()
+        .ShowWindow => a.ui.show()
+    }
+}
+
+/// Opens an address a page asked for and releases its string.
+fn App.adopt(mut a: App, url: browser.mac.Obj, page: browser.mac.Address, activate: bool) needs { browser.mac.Kit, std.sys.Clock } {
+    let text = browser.mac.text(.Some(url))
+    browser.mac.Kit.release(url)
+    let opener: Option<u64> = if a.web_at(page) is .Some(w) { .Some(w.id) } else { .None }
+    let id = a.state.open(text, opener, activate, now())
+    if !activate { a.ensure(id) }
+    a.touch()
+}
+
+/// Makes the interface match the state.
+pub fn App.refresh(mut a: App) needs { browser.mac.Kit, objc.Runtime } {
+    a.stale = false
+    for id in a.state.visible() { a.ensure(id) }
+    browser.ui.draw(mut a)
+}
+
+pub fn App.save(mut a: App) needs { std.sys.Fs, std.sys.Stdio } {
+    a.save_at = .None
+    browser.session.save(a.dir, a.state) catch { e => std.sys.Stdio.eprintln("cannot save the session: $e") }
+}
+
+/// Seconds until something has to happen without an event.
+fn App.patience(a: App) -> f64 needs { std.sys.Clock } {
+    let at = std.num.min(a.save_at ?? std.u64.MAX, a.state.next_idle_at(a.settings.unload_secs()) ?? std.u64.MAX)
+    let t = now()
+    if at <= t { 0.0 } else { std.num.min((at - t).to_f64(), 1.0e8) }
+}
+
+/// Sets the menu bar and draws the window for the first time.
+pub fn start(mut a: App) needs { browser.mac.Kit, objc.Runtime } {
+    let pool = browser.mac.Kit.pool_push()
+    browser.mac.Kit.app_menu(a.ui.app, browser.ui.menu_bar(mut a))
+    browser.mac.Kit.app_launch(a.ui.app)
+    a.refresh()
+    browser.mac.Kit.pool_pop(pool)
+}
+
+/// Handles events that are waiting, after waiting at most `limit` seconds for the first one.
+pub fn App.turn(mut a: App, limit: f64) needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let pool = browser.mac.Kit.pool_push()
+    let wait = std.num.min(limit, a.patience())
+    // Everything that is waiting is handled before the interface is redrawn once.
+    for _ in 0..200 {
+        let until = browser.mac.Kit.date_in(browser.mac.Kit.date_class(), wait)
+        wait = 0.0
+        let .Some(e) = browser.mac.Kit.app_next(a.ui.app, std.u64.MAX, until, a.ui.mode, true) else { break }
+        if browser.mac.note(e) is .Some(n) { a.receive(n) } else { browser.mac.Kit.app_send(a.ui.app, e) }
+        if a.done { break }
+    }
+    browser.mac.Kit.app_update(a.ui.app)
+    let t = now()
+    for id in a.state.idle(t, a.settings.unload_secs()) { a.ask_unload(id) }
+    let editing = a.ui.is_editing()
+    if (a.stale || editing != a.editing) && !a.done {
+        a.editing = editing
+        a.refresh()
+    }
+    if (a.save_at ?? std.u64.MAX) <= t { a.save() }
+    browser.mac.Kit.pool_pop(pool)
+}
+
+/// Saves everything, including what each open page would need to come back.
+pub fn App.finish(mut a: App) needs { browser.mac.Kit, std.sys.Fs, std.sys.Stdio } {
+    let pool = browser.mac.Kit.pool_push()
+    for w in a.webs.clone() { a.unload(w.id) }
+    a.save()
+    browser.mac.Kit.pool_pop(pool)
+}
+
+test "page text is made safe to show" {
+    assert plain("a\u{202e}b\n\u{0}c", 10) == "abc"
+    assert plain("äöü", 2) == "äö"
+    assert escape("<a href=\"x\">&") == "&lt;a href=&quot;x&quot;&gt;&amp;"
+}
+
+test "a split takes the tab below, or above at the end" {
+    let s = browser.model.State.new()
+    let a = s.open("https://a.example/", .None, true, 0)
+    assert neighbour(s, a) is .None
+    let b = s.open("https://b.example/", .None, true, 0)
+    assert neighbour(s, b) == .Some(a) && neighbour(s, a) == .Some(b)
+}
