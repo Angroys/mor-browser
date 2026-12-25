@@ -369,7 +369,7 @@ pub fn draw(mut a: browser.app.App) needs { browser.mac.Kit, objc.Runtime } {
         if at is .Some(i) && i < panes.len() { place(w.view, panes[i]) }
     }
 
-    let title = "MOR Browser"
+    let title = "zen-browser-blood"
     let url = ""
     if a.state.active() is .Some(id) && a.state.tab(id) is .Some(t) {
         title = label(t)
@@ -426,14 +426,14 @@ fn submenu(m: browser.mac.Obj, title: str, child: browser.mac.Obj) needs { brows
 /// The menu bar, which holds every shortcut.
 pub fn menu_bar(mut a: browser.app.App) -> browser.mac.Obj needs { browser.mac.Kit, objc.Runtime } {
     let bar = menu("")
-    let m = menu("MOR Browser")
-    standard(m, "About MOR Browser", "orderFrontStandardAboutPanel:", "", CMD)
+    let m = menu("zen-browser-blood")
+    standard(m, "About zen-browser-blood", "orderFrontStandardAboutPanel:", "", CMD)
     line(m)
-    standard(m, "Hide MOR Browser", "hide:", "h", CMD)
+    standard(m, "Hide zen-browser-blood", "hide:", "h", CMD)
     standard(m, "Hide Others", "hideOtherApplications:", "h", CMD | ALT)
     line(m)
-    command(mut a, m, "Quit MOR Browser", .Quit, "q", CMD)
-    submenu(bar, "MOR Browser", m)
+    command(mut a, m, "Quit zen-browser-blood", .Quit, "q", CMD)
+    submenu(bar, "zen-browser-blood", m)
 
     m = menu("File")
     command(mut a, m, "New Tab", .NewTab, "t", CMD)

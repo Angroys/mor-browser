@@ -126,7 +126,7 @@ const SHIFT: u64 = 131072
 pub fn run() -> u8 needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let r = Report {}
     try {
-        let folder = std.r#test.TempDir.with_prefix("mor-browser")?
+        let folder = std.r#test.TempDir.with_prefix("zen-browser-blood")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move server)
